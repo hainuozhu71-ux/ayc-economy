@@ -1,10 +1,10 @@
-// 《命定之诗》阿一串经济学 v1.0.0 正式版
+// 《命定之诗》阿一串经济学 v1.0.1 正式版
 // 本地同步计价、名下产业账本与快捷精算台（单文件自包含，兼容本地导入与云端加载）。
 
 (() => {
 'use strict';
 
-const VERSION = '1.0.0';
+const VERSION = '1.0.1';
 const LEDGER = 'ayc_economy_v2';
 const ENTRY_STORAGE_KEY = 'ayc_economy_entry';
 const HOOK_KEY = Symbol.for('ayc.economy.v2');
@@ -1465,23 +1465,6 @@ function collectSpans(re, s) {
   return out;
 }
 
-function findActiveStrongPurchase(text) {
-  const re = new RegExp(PURCHASE_RE.source, 'g');
-  for (const m of text.matchAll(re)) {
-    const word = m[0];
-    const before = text.slice(Math.max(0, m.index - 10), m.index);
-    const after = text.slice(m.index + word.length, m.index + word.length + 8);
-    // 排除历史/完成态/定语修饰（如「昨天买的药水」「父亲买给我的」「昨天住店时」「已经付过定金」）
-    if (PAST_PREFIX_RE.test(before) || PAST_SUFFIX_RE.test(after)) continue;
-    // 「已经付过定金」类完成态
-    if (word === '定金' && /(?:付过|交过|给过|已付|已经付)/.test(before)) continue;
-    // 营地自修/自炼（无商店、无老板时排除）
-    if (/^(?:修|修理|维修|修补|保养|炼制|打造|锻造|缝制|配药)/.test(word) && SELF_CRAFT_RE.test(text)) continue;
-    return word;
-  }
-  return '';
-}
-
 function scoreShopContext(body, location, hasAction) {
   const cap = hasAction ? 22 : 12;
   let locPts = 0, locNote = '';
@@ -1513,110 +1496,6 @@ function scoreShopContext(body, location, hasAction) {
   if (locPts >= bodyPts && locPts > 0) return { pts: locPts, note: locNote };
   if (bodyPts > 0) return { pts: bodyPts, note: bodyNote };
   return { pts: 0, note: '' };
-}
-
-function scoreTradeIntent(text, itemHits, pIntent, body = '', location = '') {
-  if (pIntent === 'declined') {
-    return { score: 0, passed: false, trigger: '', detail: '显式跳过核价（0/80）' };
-  }
-
-  // 1) 分句级明确询价优先：只要任意分句明确问价/算价/报酬/成交价（如「如果定做…需要多少钱？」「听说有药水，多少钱一瓶？」「我不买铁剑，只想知道它值多少钱」），直接过线！
-  const clauses = text.split(/[，,。；;！!？?\n]+/).map(x => x.trim()).filter(Boolean);
-  for (const cl of clauses) {
-    if (DECLINE_PRICE_RE.test(cl)) continue;
-    const askHit = cl.match(CALC_PRICE_RE)?.[0] || cl.match(DIRECT_PRICE_RE)?.[0] || cl.match(PHRASE_RE)?.[0];
-    if (askHit && !/(?:曾经|以前|昨天).{0,4}(?:问过|算过|报过)/.test(cl)) {
-      return { score: 100, passed: true, trigger: askHit, detail: `分句询价「${askHit}」+100（过线 100/${INTENT_THRESHOLD}）` };
-    }
-  }
-
-  const hypo = text.match(NEGATIVE_HYPO_RE);
-  const narr = text.match(NEGATIVE_NARR_RE);
-  const selfCraft = SELF_CRAFT_RE.test(text);
-  const activePurchase = findActiveStrongPurchase(text);
-
-  // 2) 非历史/非自修的强交易动词直通（若无虚拟假设且无个人叙事冲突）
-  if (activePurchase && !hypo && !narr && !selfCraft) {
-    return { score: 100, passed: true, trigger: activePurchase, detail: `强锚点「${activePurchase}」+100（过线 100/${INTENT_THRESHOLD}）` };
-  }
-
-  let score = 0;
-  const parts = [];
-  if (activePurchase) { score += 100; parts.push(`强锚点「${activePurchase}」+100`); }
-
-  // B类：商户招呼称谓
-  const vocs = collectSpans(MERCHANT_VOCATIVE_RE, text);
-  const anyM = vocs.length ? [] : collectSpans(MERCHANT_ANY_RE, text);
-  if (vocs.length) { score += 38; parts.push(`招呼「${vocs[0].word.trim()}」+38`); }
-  else if (anyM.length) { score += 15; parts.push(`提及「${anyM[0].word}」+15`); }
-
-  // C类：口语获取/点单/询货求推荐动作
-  const c1 = collectSpans(ACQ_STRONG_RE, text);
-  const c2 = collectSpans(ACQ_MILD_RE, text);
-  const c3 = collectSpans(ACQ_INQUIRE_RE, text);
-  let primaryTrigger = activePurchase;
-  let acqTier = 0;
-  if (c1.length) {
-    acqTier = 1;
-    score += 45; parts.push(`点单「${c1[0].word}」+45`);
-    if (!primaryTrigger) primaryTrigger = c1[0].word;
-  } else if (c2.length) {
-    acqTier = 2;
-    score += 22; parts.push(`请求「${c2[0].word}」+22`);
-    if (!primaryTrigger) primaryTrigger = c2[0].word;
-  } else if (c3.length && (itemHits.length > 0 || collectSpans(DEICTIC_RE, text).length > 0)) {
-    acqTier = 3;
-    score += 20; parts.push(`询货「${c3[0].word}」+20`);
-    if (!primaryTrigger) primaryTrigger = c3[0].word;
-  }
-
-  // D类：商品标的
-  const targets = itemHits.length ? itemHits : collectSpans(DEICTIC_RE, text);
-  if (itemHits.length) { score += 25; parts.push(`标的「${itemHits[0].word}」+25`); }
-  else if (targets.length) { score += 15; parts.push(`指代「${targets[0].word}」+15`); }
-
-  // 距离邻近倍增（C ↔ D）
-  if (acqTier > 0 && targets.length && !hypo && !narr) {
-    const activeAcqs = acqTier === 1 ? c1 : acqTier === 2 ? c2 : c3;
-    let minCD = Infinity;
-    for (const a of activeAcqs) for (const t of targets) minCD = Math.min(minCD, spanDist(a, t));
-    const mult = acqTier === 3
-      ? (minCD <= 6 ? 1.35 : minCD <= 14 ? 1.15 : 1.0)
-      : (minCD <= 4 ? 1.65 : minCD <= 10 ? 1.35 : minCD <= 18 ? 1.15 : 1.0);
-    if (mult > 1) {
-      const before = score;
-      score = Math.round(score * mult);
-      parts.push(`邻近d=${minCD} ×${mult}(${before}→${score})`);
-    }
-  }
-
-  // 三元场景共振（招呼称谓 + C1/C2 获取动作 + 标的在 16 字内共振）
-  if (vocs.length && (c1.length || c2.length) && targets.length && !hypo && !narr) {
-    let minBI = Infinity;
-    for (const v of vocs) for (const t of targets) minBI = Math.min(minBI, spanDist(v, t));
-    if (minBI <= 16) { score += 25; parts.push(`三元共振d=${minBI} +25`); }
-  }
-
-  // S类：商业场所 / 正文位置衰减注意力加权
-  if (!hypo && !narr && !selfCraft) {
-    const shopCtx = scoreShopContext(body, location, acqTier > 0);
-    if (shopCtx.pts > 0) {
-      score += shopCtx.pts;
-      parts.push(shopCtx.note);
-    }
-  }
-
-  // E类：负向假设/个人叙事/自修减权
-  if (hypo) { score -= 75; parts.push(`假设/否定「${hypo[0]}」-75`); }
-  if (narr) { score -= 75; parts.push(`叙事「${narr[0]}」-75`); }
-  if (selfCraft) { score -= 75; parts.push('自修/自造 -75'); }
-
-  return {
-    score,
-    passed: score >= INTENT_THRESHOLD,
-    trigger: primaryTrigger || (vocs[0]?.word?.trim() || ''),
-    detail: `${score}/${INTENT_THRESHOLD}（${parts.join('｜') || '无交易信号'}）`
-  };
 }
 
 function compactJobMatrix(cat, regionPct, illegal = false) {
@@ -1798,65 +1677,578 @@ function splitUserClauses(user) {
     .filter(Boolean);
 }
 
+// ==================== NLU v2 原型：Intl.Segmenter + Trie 词界粘合 + 小句槽位框架 + 中心词根归类 ====================
+
+class PrefixTrie {
+  constructor() { this.root = Object.create(null); }
+  insert(word, payload) {
+    if (!word) return;
+    let node = this.root;
+    for (let i = 0; i < word.length; i++) {
+      const ch = word[i];
+      node = node[ch] || (node[ch] = Object.create(null));
+    }
+    if (!node.$ || (payload.prio || 0) >= (node.$.prio || 0)) {
+      node.$ = payload;
+    }
+  }
+  longestMatch(text, start) {
+    let node = this.root, best = null;
+    for (let i = start; i < text.length; i++) {
+      node = node[text[i]];
+      if (!node) break;
+      if (node.$) best = { end: i + 1, word: text.slice(start, i + 1), info: node.$ };
+    }
+    return best;
+  }
+}
+
+const zhSegmenter = (typeof Intl !== 'undefined' && typeof Intl.Segmenter === 'function')
+  ? new Intl.Segmenter('zh-CN', { granularity: 'word' })
+  : null;
+
+const nluTrie = new PrefixTrie();
+
+// 1) 装载 2,100+ 精确领域商品词典进入前缀树
+for (const [w, cat] of dictionary.entries()) {
+  const grp = WORD_TO_MULTI_GROUP.get(w) || null;
+  nluTrie.insert(w, { kind: 'ITEM', cat, group: grp, prio: grp ? 3 : 2 });
+}
+
+// 2) 补充常见复合地产与西幻高频统称词（避免被拆碎）
+for (const w of ['宅邸', '府邸', '官邸', '祖宅', '老宅', '旧宅', '庄园', '庭院', '别墅', '铺面', '商铺', '店面']) {
+  nluTrie.insert(w, { kind: 'ITEM', cat: '房产', group: 'building', prio: 3 });
+}
+for (const w of ['药材', '草药', '普通药材', '基础药材']) {
+  nluTrie.insert(w, { kind: 'ITEM', cat: '常规农矿木草', group: null, prio: 2 });
+}
+for (const w of ['魔药材', '灵草', '魔草']) {
+  nluTrie.insert(w, { kind: 'ITEM', cat: '野外魔材', group: null, prio: 2 });
+}
+for (const w of ['食材', '好食材', '菜肴', '午饭', '午餐', '晚饭', '晚餐', '酒席', '宴席', '大餐']) {
+  nluTrie.insert(w, { kind: 'ITEM', cat: '餐饮加工', group: null, prio: 2 });
+}
+for (const w of ['潜行装备', '夜行衣', '夜行外罩', '潜行外罩', '隐匿斗篷', '防寒行装']) {
+  nluTrie.insert(w, { kind: 'ITEM', cat: '皮布护甲', group: null, prio: 3 });
+}
+for (const w of ['整蛊道具', '易容道具', '伪装道具', '喷雾匣', '奇物道具']) {
+  nluTrie.insert(w, { kind: 'ITEM', cat: '炼金道具', group: null, prio: 3 });
+}
+for (const w of ['留影道具', '留影器', '留影炼金道具', '留影水晶']) {
+  nluTrie.insert(w, { kind: 'ITEM', cat: '魔炼附魔', group: null, prio: 4 });
+}
+
+// 3) 装载「不可拆粘合保护词」（彻底消灭“别墅→别”、“雇佣兵→雇”、“搞丢→搞”、“整理→整”、“便宜了→便宜”误拆）
+for (const w of [
+  '咖啡馆', '茶馆', '饭馆', '餐馆', '酒馆', '旅馆', '妓院', '书店', '药店', '武器店', '防具店', '交易行', '商行', '拍卖行',
+  '雇佣兵', '拍卖场', '拍卖会', '买卖', '做买卖', '好生意', '谈生意', '没生意', '没什么生意',
+  '别人', '别处', '别的', '别致', '别样', '别离', '别扭', '别针', '分别', '区别', '特别', '告别', '鉴别', '派别', '级别', '性别',
+  '整理', '整顿', '整齐', '整个', '整整', '整蛊', '整体', '整夜', '整天', '整月',
+  '搞丢', '搞错', '搞砸', '搞半天', '搞不好', '搞鬼', '搞清楚', '搞明白',
+  '卖萌', '卖弄', '卖力', '卖命', '卖乖', '卖关子', '卖破绽', '出卖', '背叛出卖',
+  '买不起', '买不到', '卖不出', '卖不掉', '占便宜', '讨便宜', '便宜了'
+]) {
+  if (!dictionary.has(w)) nluTrie.insert(w, { kind: 'GLUE_SAFE', prio: 5 });
+}
+
+// 4) 装载核心交易动作谓语进入前缀树
+const ACTION_LEXICON = [
+  ['BUY',    ['购买', '采购', '采买', '添置', '置办', '买下', '买点', '买些', '去买', '想买', '要买', '再买', '顺便买', '盘下', '买']],
+  ['SELL',   ['卖掉', '卖给', '出售', '出手', '脱手', '变卖', '典当', '销赃', '回收', '收购', '转手卖', '拿去卖', '卖']],
+  ['REPAIR', ['修理', '维修', '修补', '修缮', '保养', '打磨', '开刃', '重铸', '翻新', '修好']],
+  ['RENT',   ['租用', '租借', '包租', '包车', '租车', '包船', '租船', '包艇', '租房', '租铺', '借炉', '借用', '投宿', '住店', '开房', '租']],
+  ['HIRE',   ['雇佣', '聘请', '招募', '招聘', '招收', '请一位', '雇一位', '招个', '雇']],
+  ['JOB',    ['找工作', '找份工作', '找一份工作', '找份别的工作', '找一份别的工作', '打工', '应聘', '求职', '谋生']],
+  ['REG',    ['公会注册', '注册冒险者', '登记成', '注册成']],
+  ['DEPOSIT',['交定金', '付定金', '给定金', '交订金', '付订金', '付押金', '交押金', '结账', '买单', '付钱', '付款']],
+  ['DINE',   ['请客吃饭', '吃顿好的', '吃一顿', '吃顿饭', '下馆子', '点菜']],
+  ['QUOTE',  ['多少钱', '什么价', '怎么卖', '怎么收费', '怎么收钱', '值多少钱', '值几个钱', '报价', '报个价', '估价', '估值', '核价', '算价', '计价', '试算', '精算', '开个价', '工费怎么算', '工费多少', '船票怎么算', '怎么算钱']]
+];
+for (const [act, list] of ACTION_LEXICON) {
+  for (const w of list) {
+    const existing = nluTrie.longestMatch(w, 0);
+    if (existing && existing.end === w.length && existing.info.kind === 'ITEM') {
+      existing.info.act = act;
+    } else {
+      nluTrie.insert(w, { kind: 'ACT', act, prio: w.length >= 2 ? 4 : 1 });
+    }
+  }
+}
+
+// 5) 双轨分词器：Trie 最长专名优先 + Intl.Segmenter 自然词边界对齐
+function tokenizeClause(s) {
+  const segBounds = new Map();
+  if (zhSegmenter) {
+    for (const seg of zhSegmenter.segment(s)) {
+      segBounds.set(seg.index, { end: seg.index + seg.segment.length, isWord: Boolean(seg.isWordLike) });
+    }
+  }
+  const tokens = [];
+  let i = 0;
+  while (i < s.length) {
+    const ch = s[i];
+    if (/\s/.test(ch)) { i++; continue; }
+    const tm = nluTrie.longestMatch(s, i);
+    const sb = segBounds.get(i);
+
+    if (tm && (tm.word.length >= 2 || !sb || sb.end === i + 1)) {
+      tokens.push({ text: tm.word, pos: i, end: tm.end, ...tm.info });
+      i = tm.end;
+      continue;
+    }
+    if (sb) {
+      const segText = s.slice(i, sb.end);
+      tokens.push({ text: segText, pos: i, end: sb.end, kind: sb.isWord ? 'WORD' : 'PUNCT' });
+      i = sb.end;
+      continue;
+    }
+    tokens.push({ text: ch, pos: i, end: i + 1, kind: 'CHAR' });
+    i++;
+  }
+  return tokens;
+}
+
+// 6) 中心词根分类表（Head-Noun Taxonomy）——仅在当前小句具备有效交易/求职/核价框架时激活兜底
+const HEAD_NOUN_RULES = [
+  { re: /(?:潜行|夜行|隐匿|伪装|防寒|轻便|刺客|游侠|盗贼).{0,3}(?:装备|行装|行头|外罩|罩衫|衣|服|斗篷)/g, cat: '皮布护甲', prio: 3 },
+  { re: /(?:附魔|魔导|魔法|元素|秘银|符文).{0,4}(?:装备|武器|防具|道具|器皿|水晶|器)/g, cat: '魔炼附魔', prio: 3 },
+  { re: /(?:[^\s，,。；;！!？?、的这那枚颗把件个副套瓶张本]{0,4})?(?:留影|录音|传讯|照明|恒温|探测|占卜|窥视|投影).{0,3}(?:水晶|道具|器|石|匣)/g, cat: '魔炼附魔', prio: 4 },
+  { re: /(?:整蛊|易容|伪装|迷幻|催眠|烟雾|闪光|炼金).{0,4}(?:道具|喷雾|药粉|炸弹|匣|器皿|瓶)/g, cat: '炼金道具', prio: 3 },
+  { re: /(?:星铜|琉璃|玻璃|蒸馏|实验|炼金).{0,4}(?:器皿|器具|器材|工具|瓶)/g, cat: '炼金道具', prio: 3 },
+  { re: /(?:魔|灵|深海|高阶|稀有|龙|妖).{0,4}(?:药材|材料|矿石|草药|晶石)/g, cat: '野外魔材', prio: 3 },
+  { re: /(?:药材|草药|香料|矿石|木料|石料|皮料|布料|食材)/g, catFn: w => w === '食材' ? '餐饮加工' : '常规农矿木草', prio: 2 },
+  { re: /(?:宅邸|府邸|官邸|祖宅|老宅|旧宅|家宅|庄园|别墅|院落|铺子|商铺|店面|公寓|房产)/g, cat: '房产', group: 'building', prio: 3 },
+  { re: /(?:午饭|午餐|晚饭|晚餐|早饭|早餐|便饭|大餐|盛宴|酒席|宴席|茶点|糕点|甜点)/g, cat: '餐饮加工', prio: 2 },
+  { re: /(?:武器|兵刃|刀剑)/g, cat: '标准剑', prio: 2 },
+  { re: /(?:重甲|板甲)/g, cat: '重型全身护甲', prio: 2 },
+  { re: /(?:铠甲|铁甲|钢甲|盾牌)/g, cat: '金属护具', prio: 2 },
+  { re: /(?:护甲|防具|皮甲|软甲)/g, cat: '皮布护甲', prio: 2 },
+  { re: /(?:道具|药剂|魔药)/g, catFn: w => w === '道具' ? '炼金道具' : '标准药剂', prio: 2 }
+];
+
+const STRUCTURAL_SLOT_RULES = [
+  {
+    name: '公会/协会注册登记',
+    re: /(?:公会|协会|行会).{0,12}(?:登记|注册|办证|考取)|(?:登记|注册)(?:成|为)?.{0,8}(?:冒险者|炼金师|施法者|学徒|会员)/g,
+    act: 'REG', cat: '公会注册', score: 95
+  },
+  {
+    name: '求职应聘岗位薪资',
+    re: /(?:找(?:一?份)?(?:别的|长期|包食宿)?[^，,。；;！!？?]{0,12}(?:工作|活计|差事))|(?:招收.{0,6}(?:助手|学徒|伙计|护卫|顾问))|(?:(?:干干|当个?|做个?|应聘|谋一份).{0,6}(?:护卫|保镖|助手|顾问|教师|伙计|店员|学徒|厨师|佣兵))/g,
+    act: 'JOB', cat: '岗位工资', score: 90
+  },
+  {
+    name: '接取公会委托',
+    re: /接(?:下|取|上)?.{0,6}(?:委托|悬赏)/g,
+    act: 'BUY', cat: '公会委托', score: 95
+  },
+  {
+    name: '预付雇佣/情报定金',
+    re: /(?<!已|已经)(?:交|付|给|预付|先付)(?!过).{0,4}(?:定金|订金|押金|诚意金)/g,
+    act: 'DEPOSIT',
+    catFn: fullText => /情报|打探|探底|潜入|摸进|暗中|暗巷|私活|黑市|水鬼|买凶|灭口/.test(fullText) ? '地下悬赏' : '公会委托',
+    score: 88
+  },
+  {
+    name: '旅宿入住多晚',
+    re: /住[一二两三四五六七八九十\d]{1,2}个?(?:晚上|晚|夜|天)/g,
+    act: 'RENT', cat: '房产', group: 'building', score: 92
+  },
+  {
+    name: '邀约正式用餐宴请',
+    re: /请(?:你|自己|大家|她|他|各位)?.{0,8}吃(?:一?顿|顿好的|大餐|午饭|午餐|晚饭|晚餐)|去.{1,12}(?:吃顿好的|吃一?顿饭|吃晚饭|吃午饭|吃饭|下馆子)/g,
+    act: 'DINE', cat: '餐饮加工', score: 85
+  }
+];
+
+function maskRelativeModifiers(clause) {
+  return clause.replace(
+    /(?:昨天|前天|上周|上个月|去年|上次|以前|之前|曾经|早已|已经|刚才|父亲|母亲|祖父|朋友|亲手|自己)(?:[^，,。；;！!？?“”"（）()]{0,8}?)(?:买的|卖的|炼制的|打造的|锻造的|缝制的|调配的|送的|留下的|给我的|买给我的)/g,
+    m => '□'.repeat(m.length)
+  );
+}
+
+function extractClauseItems(clause, allowHeadFallback = false) {
+  // 排除「去交易行/到商行/在公会厅馆」这类纯粹把场馆当移动目的地的介宾结构（除非明确买下/盘下/建该场馆）
+  const cleanedVenue = !/(?:买下|盘下|收购|建|盖|开).{0,4}(?:交易行|商行|撮合厅)/.test(clause)
+    ? clause.replace(/(?:去|到|在|往|进|回)(?:交易行|商行|公会厅馆|撮合厅)/g, m => '□'.repeat(m.length))
+    : clause;
+  const baseHits = hitsIn(cleanedVenue).map(h => {
+    // 剥离旧后缀正则偶然吞入的句首量词（如「枚古怪探测水晶」->「古怪探测水晶」），避免量词虚增跨度压倒功能词根
+    const mClf = h.word.match(/^(?:[一两二三四五六七八九十百千万几半]+)?[枚颗株根支条只道口顶面盏尊](?=.{2,})/);
+    if (mClf && !dictionary.has(h.word)) {
+      const cut = mClf[0].length;
+      return { ...h, word: h.word.slice(cut), pos: h.pos + cut };
+    }
+    return h;
+  });
+  if (!allowHeadFallback) return baseHits;
+
+  // 将精确词典候选与中心词根候选统一纳入「最长跨度优先（Longest-Span Wins）」归并，杜绝「深海魔药材」被腰斩为「深海魔药」
+  const cands = [...baseHits];
+  for (const rule of HEAD_NOUN_RULES) {
+    rule.re.lastIndex = 0;
+    for (const m of cleanedVenue.matchAll(rule.re)) {
+      const word = m[0];
+      const pos = m.index, end = pos + word.length;
+      const cat = rule.catFn ? rule.catFn(word) : rule.cat;
+      const grp = rule.group || WORD_TO_MULTI_GROUP.get(word) || null;
+      cands.push({
+        cat, word, pos, end,
+        group: grp, dedupeKey: grp ? 'multi:' + grp : cat,
+        priority: rule.prio || 2
+      });
+    }
+  }
+  cands.sort((a, b) => ((b.end - b.pos) - (a.end - a.pos)) || ((b.priority || 1) - (a.priority || 1)) || (a.pos - b.pos));
+  const merged = [];
+  for (const c of cands) {
+    if (merged.some(a => c.pos < a.end && a.pos < c.end)) continue;
+    merged.push(c);
+  }
+  merged.sort((a, b) => a.pos - b.pos);
+  return merged;
+}
+
+function parseUserSentences(user) {
+  const units = [];
+  const oocRe = /[（(]([^（）()]{2,80})[）)]/g;
+  let om;
+  while ((om = oocRe.exec(user)) !== null) {
+    units.push({ text: om[1].trim(), isOoc: true });
+  }
+  const rest = user.replace(oocRe, '。');
+  // 按句末标点及小说对话双引号切分独立话语单元，彻底隔离旁白动作与角色台词
+  const rawSents = rest.split(/[。！？!?\n“”"「」]+/).map(x => x.trim()).filter(Boolean);
+  for (const st of rawSents) {
+    units.push({ text: st, isOoc: false });
+  }
+  return units;
+}
+
+const PURE_PROP_ACTION_RE = /(?:整理|理了理|摸了摸|抚过|摩挲|握着|握紧|提着|提起|举起|拔出|插回|收起|收回|戴上|戴稳|戴好|摘下|脱下|穿上|披着|披上|端着|捧着|塞进|揣进|掏出|拿出|取出|递给|交给|还给|送给|献给|擦了擦|拍了拍|按了按)/;
+const COUNTERFACTUAL_WISH_RE = /^(?:要是|如果|假如).{1,18}(?:就好了|该多好|多好啊?)$/;
+const NEGATED_ACTION_RE = /(?:不买|不卖|不要|不用|不必|无需|没钱买|买不起|买不到|先不买|不想买|没有卖|没卖|不打算买)/;
+
+function analyzeClauseFrame(cl, parentSent, isOoc, shopCtxPts, sentVoc = null) {
+  if (!cl) return null;
+  if (DECLINE_PRICE_RE.test(cl)) {
+    return { declined: true, score: 0, act: 'DECLINE', items: [], detail: '显式跳过核价' };
+  }
+  if (COUNTERFACTUAL_WISH_RE.test(cl)) {
+    return { score: 0, act: 'NONE', items: [], detail: '反事实感叹' };
+  }
+
+  const masked = maskRelativeModifiers(cl);
+  const tokens = tokenizeClause(masked);
+
+  // 1) 显式问价 / 算价短语
+  const askHit = masked.match(CALC_PRICE_RE)?.[0] || masked.match(DIRECT_PRICE_RE)?.[0] || masked.match(PHRASE_RE)?.[0];
+  if (askHit && !/(?:曾经|以前|昨天).{0,4}(?:问过|算过|报过)/.test(cl)) {
+    const isResale = /回收|收购|卖给(?!我|咱)|出售|二手|脱手|肯出多少/.test(cl);
+    const isRepair = /修|修理|维修|修补|保养|工费/.test(cl) && /修|磨|补|保养/.test(parentSent);
+    const items = extractClauseItems(cl, true);
+    return {
+      score: 100,
+      passed: true,
+      act: isRepair ? 'REPAIR' : (isResale ? 'SELL' : 'QUOTE'),
+      resale: isResale,
+      trigger: askHit,
+      items,
+      detail: `小句询价框架「${askHit}」+100`
+    };
+  }
+
+  // 2) 结构化语义组合槽
+  for (const sr of STRUCTURAL_SLOT_RULES) {
+    sr.re.lastIndex = 0;
+    const sm = sr.re.exec(masked);
+    if (sm && !NEGATED_ACTION_RE.test(masked)) {
+      const cat = sr.catFn ? sr.catFn(parentSent) : sr.cat;
+      const items = extractClauseItems(cl, true);
+      const grp = sr.group || null;
+      if (!items.some(x => x.cat === cat || (grp && x.group === grp))) {
+        items.unshift({ cat, word: sm[0], pos: sm.index, end: sm.index + sm[0].length, group: grp, dedupeKey: grp ? 'multi:' + grp : cat, priority: 3 });
+      }
+      return {
+        score: sr.score,
+        passed: sr.score >= INTENT_THRESHOLD,
+        act: sr.act,
+        resale: false,
+        trigger: sm[0],
+        items,
+        detail: `结构槽「${sr.name}:${sm[0]}」+${sr.score}`
+      };
+    }
+  }
+
+  // 3) 局部否定剔除分句
+  if (CLAUSE_NEG_DROP_RE.test(cl) || NEGATED_ACTION_RE.test(masked)) {
+    return {
+      score: 0,
+      passed: false,
+      negatedDrop: true,
+      act: 'NEG',
+      items: extractClauseItems(cl, false),
+      detail: `小句否定「${cl.slice(0, 12)}」`
+    };
+  }
+
+  // 4) 营地自修/自炼/自磨
+  const isSelfWork = (SELF_CRAFT_RE.test(masked) || /(?:自己|自行|亲自|随身).{0,8}(?:打磨|磨剑|磨刀|开刃|保养)/.test(masked))
+    && !/卖|出售|出手|回收/.test(masked);
+  if (isSelfWork) {
+    return { score: 0, passed: false, act: 'SELF', items: [], detail: '自行修造（非交易）' };
+  }
+
+  // 5) 分词 Token 流提取主干交易谓语槽
+  const actToken = tokens.find(t => t.kind === 'ACT' || t.act);
+  const strongOrder = collectSpans(ACQ_STRONG_RE, masked);
+  const mildOrder = collectSpans(ACQ_MILD_RE, masked);
+  const inquireOrder = collectSpans(ACQ_INQUIRE_RE, masked);
+  const localVocs = collectSpans(MERCHANT_VOCATIVE_RE, cl);
+  const vocs = localVocs.length ? localVocs : (sentVoc ? [sentVoc] : []);
+
+  let primaryAct = actToken ? actToken.act : '';
+  let triggerWord = actToken ? actToken.text : '';
+
+  if (actToken) {
+    const before = masked.slice(Math.max(0, actToken.pos - 10), actToken.pos);
+    const after = masked.slice(actToken.end, actToken.end + 6);
+    if (PAST_PREFIX_RE.test(before) || PAST_SUFFIX_RE.test(after)) {
+      // 例外：「把祖传的宅邸卖了大概能偿清哪些欠款」「把魔药卖掉」中「卖了/卖掉」是处置态而非历史回忆！
+      const isDisposal = /把.{1,16}卖了/.test(masked);
+      if (!isDisposal) {
+        primaryAct = '';
+        triggerWord = '';
+      }
+    }
+    if (/^(?:炼制|打造|锻造|铸造|缝制)$/.test(actToken.text) && !vocs.length && shopCtxPts < 15 && !/请|帮我|找.{0,4}(?:铁匠|大师|工坊|店)/.test(masked)) {
+      primaryAct = '';
+      triggerWord = '';
+    }
+  }
+
+  if (primaryAct === 'SELL' && /(?:卖|出售|让|转)给(?:我|咱|我们|本小姐|少爷|老夫)/.test(cl)) {
+    primaryAct = 'BUY';
+  }
+
+  const hasLocalHypo = /(?:如果|要是|假如|倘若|听说|据说|本来想|曾经)/.test(masked);
+
+  if (primaryAct && !hasLocalHypo) {
+    const isResale = (primaryAct === 'SELL' || /回收|收购|卖给(?!我|咱)|出售|二手|脱手/.test(cl)) && !/(?:卖|出售|让|转)给(?:我|咱|我们)/.test(cl);
+    const items = extractClauseItems(cl, true);
+    return {
+      score: 100,
+      passed: true,
+      act: primaryAct,
+      resale: isResale,
+      trigger: triggerWord,
+      items,
+      detail: `小句交易谓语「${triggerWord}(${primaryAct})」+100`
+    };
+  }
+
+  // 6) 口语点单 / 进店求推荐框架
+  const hasPurePropVerb = PURE_PROP_ACTION_RE.test(masked) && !strongOrder.length && !vocs.length;
+  if (hasPurePropVerb) {
+    return { score: 0, passed: false, act: 'PROP_NARR', items: [], detail: '随身物品动作描写' };
+  }
+
+  const rawItems = extractClauseItems(cl, Boolean(strongOrder.length || vocs.length));
+  const topicItems = extractClauseItems(cl, true); // 供同句后半截主干谓语（如「这批深海魔药材留着没用，全部卖掉」「伯爵府邸若抛售，买下要多少钱」）回溯前置话题宾语！
+  const deictics = collectSpans(DEICTIC_RE, masked);
+  const targets = rawItems.length ? rawItems : deictics;
+
+  let score = 0;
+  const notes = [];
+  if (vocs.length) { score += 38; notes.push(`招呼「${vocs[0].word.trim()}」+38`); }
+  if (strongOrder.length) {
+    score += 55; triggerWord = triggerWord || strongOrder[0].word;
+    notes.push(`点单「${strongOrder[0].word}」+55`);
+  } else if (mildOrder.length) {
+    score += 24; triggerWord = triggerWord || mildOrder[0].word;
+    notes.push(`请求「${mildOrder[0].word}」+24`);
+  } else if (inquireOrder.length && targets.length) {
+    score += 22; triggerWord = triggerWord || inquireOrder[0].word;
+    notes.push(`询货「${inquireOrder[0].word}」+22`);
+  }
+
+  if (rawItems.length) { score += 28; notes.push(`标的「${rawItems[0].word}」+28`); }
+  else if (deictics.length && (strongOrder.length || mildOrder.length || inquireOrder.length)) {
+    score += 16; notes.push(`指代「${deictics[0].word}」+16`);
+  }
+
+  const acqSpans = strongOrder.length ? strongOrder : mildOrder.length ? mildOrder : inquireOrder;
+  if (acqSpans.length && targets.length && !hasLocalHypo) {
+    let minD = Infinity;
+    for (const a of acqSpans) for (const t of targets) minD = Math.min(minD, spanDist(a, t));
+    const mult = strongOrder.length
+      ? (minD <= 6 ? 1.45 : minD <= 14 ? 1.2 : 1.0)
+      : (minD <= 6 ? 1.35 : minD <= 14 ? 1.15 : 1.0);
+    if (mult > 1) {
+      const prev = score;
+      score = Math.round(score * mult);
+      notes.push(`邻近d=${minD} ×${mult}(${prev}→${score})`);
+    }
+  }
+
+  if (vocs.length && (strongOrder.length || mildOrder.length) && targets.length && !hasLocalHypo) {
+    score += 22; notes.push('三元共振+22');
+  }
+
+  if (!hasLocalHypo && (acqSpans.length || vocs.length) && shopCtxPts > 0) {
+    // 仅有招呼而无任何点单/询货动词时（如铁匠铺里问「老板，这把骑士剑是什么来历？」），场景加成上限收缩为 12 分，避免寒暄/问背景故事越界
+    const effShopPts = acqSpans.length > 0 ? shopCtxPts : Math.min(12, shopCtxPts);
+    score += effShopPts;
+    notes.push(`场景+${effShopPts}`);
+  }
+
+  if (hasLocalHypo) {
+    score -= 65; notes.push('小句假设模态-65');
+  }
+
+  return {
+    score,
+    passed: score >= INTENT_THRESHOLD,
+    act: score >= INTENT_THRESHOLD ? 'ORDER' : 'NONE',
+    resale: false,
+    trigger: triggerWord || (vocs[0]?.word?.trim() || ''),
+    items: score >= INTENT_THRESHOLD ? rawItems : [],
+    passiveItems: topicItems,
+    detail: `${score}/${INTENT_THRESHOLD}（${notes.join('｜') || '无交易槽'}）`
+  };
+}
+
 function scan(input, messages = []) {
-  const user = cleanInput(input.user), body = cleanInput(input.body);
+  const rawUser = String(input.user || '');
+  const user = cleanInput(rawUser), body = cleanInput(input.body);
   const market = input.overrideMarket || localMarket(input.location || '', messages);
   const result = { market, reason: '', trigger: '', intentScore: 0, intentDetail: '', hits: [], omitted: [], sheet: '' };
   const done = reason => Object.assign(result, { reason });
   if (!user) return done('缺少本轮玩家文字。');
-  const intent = priceIntent(user);
-  if (intent === 'declined') { result.intentDetail = '0/80（玩家显式跳过核价）'; return done('玩家明确跳过核价。'); }
 
-  // 1) 按分句提取玩家标的：支持局部否定剔除（「不要药水，给铰链报价」）与分句独立买卖方向（「卖铁剑再买药水」）
-  const userClauses = splitUserClauses(user);
+  if (priceIntent(user) === 'declined') {
+    result.intentDetail = '0/80（玩家显式跳过核价）';
+    return done('玩家明确跳过核价。');
+  }
+
+  const shopCtx = scoreShopContext(body, input.location || '', true);
+  const units = parseUserSentences(rawUser);
+
+  let bestFrame = null;
+  let bestSentText = '';
   const activeDirect = [];
   const negatedDirect = [];
-  for (const cl of userClauses) {
-    const clHits = hitsIn(cl);
-    if (!clHits.length) continue;
-    const isNegDrop = CLAUSE_NEG_DROP_RE.test(cl) && !DIRECT_PRICE_RE.test(cl) && !CALC_PRICE_RE.test(cl);
-    const clResale = /回收|收购|卖给(?!我|咱)|出售|二手|脱手/.test(cl);
-    for (const h of clHits) {
-      const tagged = { ...h, clauseText: cl, clauseResale: clResale };
-      if (isNegDrop) negatedDirect.push(tagged);
-      else activeDirect.push(tagged);
+  const focalNarrItems = []; // 记录玩家本轮旁白里明确「指了指/看向柜台」指向的焦点物品（解决本轮内先指物、后台词说「这玩意儿什么价」的自回指！）
+
+  for (const unit of units) {
+    const unitClean = cleanInput(unit.text);
+    if (!unit.isOoc && /(?:指了指|指着|看向|望向|端详|打量|拿起).{0,20}(?:柜台|架上|摊位|丝绒垫|橱窗|摆出)/.test(unitClean)) {
+      focalNarrItems.push(...extractClauseItems(unitClean, true).map(h => ({ ...h, clauseText: unitClean })));
+    }
+    const subClauses = splitUserClauses(unitClean);
+    const sentFrames = [];
+    const sentPassiveItems = [];
+    // 句首称呼语（如「老板，有没有什么技能书推荐？」）在同一句内共享给后续分句
+    const sentVocs = collectSpans(MERCHANT_VOCATIVE_RE, unitClean);
+    const leadVoc = sentVocs.length ? sentVocs[0] : null;
+
+    for (const cl of subClauses) {
+      const f = analyzeClauseFrame(cl, unitClean, unit.isOoc, shopCtx.pts, leadVoc);
+      if (!f) continue;
+      if (f.declined) {
+        result.intentDetail = '0/80（玩家显式跳过核价）';
+        return done('玩家明确跳过核价。');
+      }
+      sentFrames.push({ cl, f });
+      if (f.negatedDrop && f.items?.length) {
+        for (const h of f.items) negatedDirect.push({ ...h, clauseText: cl, clauseResale: false });
+      } else if (f.passiveItems?.length) {
+        sentPassiveItems.push(...f.passiveItems.map(h => ({ ...h, clauseText: cl })));
+      }
+    }
+
+    // 「把 [宾语] …，其它全部 [卖掉]」句式：若同句末尾是明确 SELL 谓语且前分句是「把…」前置宾语，将前分句标的统一归为 SELL！
+    const hasBaSellTail = /^["“「]?把/.test(unitClean) && sentFrames.some(x => x.f.passed && x.f.act === 'SELL' && (!x.f.items || !x.f.items.length));
+
+    let inheritedAct = null;
+    for (const { cl, f } of sentFrames) {
+      if (f.passed) {
+        if (hasBaSellTail && f.act === 'ORDER') {
+          // 「把昨天炼制的魔药除了留一瓶最好的，其它全部卖掉」中「留一瓶」是排除状语，主干动作是尾句 SELL！
+          for (const h of (f.items || [])) {
+            activeDirect.push({ ...h, clauseText: unitClean, clauseResale: true });
+          }
+          continue;
+        }
+        inheritedAct = f;
+        if (!bestFrame || f.score >= bestFrame.score) { bestFrame = f; bestSentText = unitClean; }
+        if (f.items?.length) {
+          for (const h of f.items) {
+            activeDirect.push({ ...h, clauseText: cl, clauseResale: Boolean(f.resale) });
+          }
+        } else if (sentPassiveItems.length) {
+          for (const h of sentPassiveItems) {
+            activeDirect.push({ ...h, clauseResale: Boolean(f.resale) });
+          }
+        }
+      } else if (inheritedAct && !f.negatedDrop && f.act !== 'PROP_NARR' && f.act !== 'SELF') {
+        // 同一句话内紧随 BUY/SELL 主句后的并列名词短语分句（splitUserClauses 已切掉「还有/以及」），自动继承前分句交易方向
+        const conjItems = extractClauseItems(cl, true);
+        if (conjItems.length && !/(?:如果|要是|假如)/.test(cl)) {
+          for (const h of conjItems) {
+            activeDirect.push({ ...h, clauseText: cl, clauseResale: Boolean(inheritedAct.resale) });
+          }
+        }
+      }
+      if (!bestFrame || f.score > bestFrame.score) { bestFrame = f; bestSentText = unitClean; }
     }
   }
 
-  // 若用户说「我不买铁剑，只想知道它值多少钱」，前分句被标记不买、后分句用代词问价 -> 自动回溯前分句的铁剑！
   let direct = activeDirect;
-  if (!direct.length && negatedDirect.length && /它|这|那/.test(user)) {
+  if (!direct.length && negatedDirect.length && bestFrame?.passed && /它|这|那/.test(user)) {
     direct = negatedDirect;
   }
 
-  if (!direct.length && /有什么|有啥|看看.{0,5}(新货|稀罕货|好货|奇物|菜单|委托板)/.test(user) && intent !== 'explicit') {
+  if (!direct.length && /有什么|有啥|看看.{0,5}(新货|稀罕货|好货|奇物|菜单|委托板)/.test(user) && bestFrame?.act !== 'QUOTE') {
     result.intentDetail = '0/80（陈列浏览，未指明商品）';
     return done('尚未指明商品，留给剧情陈列。');
   }
-  const scored = scoreTradeIntent(user, direct, intent, body, input.location || '');
-  result.intentScore = scored.score;
-  result.intentDetail = scored.detail;
-  result.trigger = scored.trigger;
-  if (!scored.passed) return done('未达到交易意图阈值（' + scored.detail + '）。');
+
+  if (!bestFrame || !bestFrame.passed) {
+    result.intentScore = bestFrame ? bestFrame.score : 0;
+    result.intentDetail = bestFrame ? bestFrame.detail : '0/80（无交易信号）';
+    result.trigger = bestFrame?.trigger || '';
+    return done('未达到交易意图阈值（' + result.intentDetail + '）。');
+  }
+
+  result.intentScore = bestFrame.score;
+  result.intentDetail = bestFrame.detail;
+  result.trigger = bestFrame.trigger;
 
   let hits = direct, source = '玩家', sample = user, preferTail = false;
   if (!hits.length) {
-    const hasPronoun = /这|那|它|上述|刚才|上面|前面|前述|同款|一样|再来|再做/.test(user);
-    const isShortQuery = /^(?:请|帮我|麻烦|给我|老板|店主|掌柜|再|重新|精确|一下|算算|算一下|算价|计价|核价|报价|估价|询价|问价|多少钱|什么价|怎么卖|值几个钱|算我多少|肯出多少|便宜点|打个折|[啊呢呀吧，。！？?！\s])+$/u.test(user);
+    const checkSpan = bestSentText || user;
+    const hasPronoun = /(?:这|那)[一两二三四五六七八九十几半]?[把件套副瓶本张个条座辆架艘匹份间]|这个|那个|这玩意儿?|那玩意儿?|这东西|那东西|它|上述|刚才|上面|前面|前述|同款|一样|再来|再做|上一位/.test(checkSpan);
+    const isShortQuery = /^(?:请|帮我|麻烦|给我|老板|店主|掌柜|再|重新|精确|一下|算算|算一下|算价|计价|核价|报价|估价|询价|问价|多少钱|什么价|怎么卖|值几个钱|算我多少|肯出多少|便宜点|打个折|[啊呢呀吧，。！？?！\s])+$/u.test(checkSpan);
     if (!hasPronoun && !isShortQuery) return done('未识别交易标的。');
 
-    const fg = pickForegroundBodyHits(body);
-    if (fg.hits.length) {
-      hits = fg.hits; source = fg.source; sample = fg.sample; preferTail = false;
+    if (focalNarrItems.length) {
+      hits = focalNarrItems; source = '玩家本轮指代'; sample = user; preferTail = true;
     } else {
-      const previous = cleanInput(input.previous || '');
-      const prevHits = hitsIn(previous);
-      if (prevHits.length) { hits = prevHits; source = '上轮玩家'; sample = previous; preferTail = false; }
+      const fg = pickForegroundBodyHits(body);
+      if (fg.hits.length) {
+        hits = fg.hits; source = fg.source; sample = fg.sample; preferTail = false;
+      } else {
+        const previous = cleanInput(input.previous || '');
+        const prevHits = hitsIn(previous);
+        if (prevHits.length) { hits = prevHits; source = '上轮玩家'; sample = previous; preferTail = false; }
+      }
     }
     if (!hits.length) return done('明确询价，但正文与玩家文字均未命中分类词。');
   }
 
-  // 按标的+买卖方向去重（保留同物既问买又问卖的独立方向！）
   const orderedHits = [];
   const seenKey = new Set();
   for (const h of (preferTail ? [...hits].reverse() : hits)) {
@@ -1867,15 +2259,15 @@ function scan(input, messages = []) {
     }
   }
 
-  // 跨分句维修费保护：若句中明确问「修好/修理费/维修费」，且命中武器或护具，则升级为「金属维修」避免误报全新成品价
-  const hasRepairFeeCue = /修好|修理费|维修费|修补费/.test(user) && !/新买|买一把|打造一把/.test(user);
+  const hasRepairFeeCue = (/修好|修理费|维修费|修补费/.test(user) || bestFrame.act === 'REPAIR') && !/新买|买一把|打造一把/.test(user);
   if (hasRepairFeeCue && !orderedHits.some(h => h.cat === '金属维修')) {
     const gearIdx = orderedHits.findIndex(h => ['标准剑', '金属护具', '重型全身护甲', '皮布护甲', '金属锻造'].includes(h.cat) || h.group === 'armor');
     if (gearIdx >= 0) {
       orderedHits[gearIdx] = { ...orderedHits[gearIdx], cat: '金属维修', group: null, dedupeKey: '金属维修' };
     }
   }
-  const fallbackResale = /回收|收购|卖给(?!我|咱)|出售|二手|脱手/.test(user);
+
+  const fallbackResale = Boolean(bestFrame.resale) || /回收|收购|卖给(?!我|咱)|出售|二手|脱手/.test(user);
   for (const hit of orderedHits.slice(0, 3)) {
     const clause = hit.clauseText || sample.split(/以及|还有|同时|[和与。；;\n，,、]/).find(v => v.includes(hit.word)) || hit.word;
     const specText = source === '玩家' ? (orderedHits.length === 1 && !negatedDirect.length ? user : clause) : (user + ' ' + clause);
@@ -1899,6 +2291,7 @@ function scan(input, messages = []) {
     + '\n</本轮计价参考>';
   return done('触发本地参考表（来源：' + source + '）。');
 }
+
 
 // ==================== 产业账本、MVU 异步安全落盘与生命周期管理 ====================
 
@@ -2002,7 +2395,7 @@ function billText(snap, user) {
       if (notifyDue) lines.push(safeLabel(shop.name) + ' ' + due.desc + '，待收 ' + due.amount);
       else if (explicit) lines.push(safeLabel(shop.name) + ' 月所得 ' + shopQuote(shop)[businessExact].floor() + '；' + (snap.date ? '下次 ' + period(shop.next) + shop.day + '日' : '游戏日期未识别'));
     } catch (err) {
-      console.warn('[阿一串经济学 v1.0.0] 跳过异常产业条目：', shop?.name, err?.message || err);
+      console.warn('[阿一串经济学 v1.0.1] 跳过异常产业条目：', shop?.name, err?.message || err);
     }
   }
   return lines.length ? '<名下产业核准账单>\n' + lines.join('\n') + '\n仅作待收或查询；钱袋由玩家在面板确认时更新，正文不得重复记款。\n</名下产业核准账单>' : '';
@@ -2087,7 +2480,7 @@ function transact(change, expected, { redraw = true, txId = '' } = {}) {
             await mvu.replaceMvuData(rollbackData, target);
             return snapshot(context().chat || []).state?.主角?.金钱 === money;
           } catch (rbErr) {
-            console.error('[阿一串经济学 v1.0.0] 钱袋回滚失败：', rbErr);
+            console.error('[阿一串经济学 v1.0.1] 钱袋回滚失败：', rbErr);
             return false;
           }
         };
@@ -2141,12 +2534,12 @@ function transact(change, expected, { redraw = true, txId = '' } = {}) {
       await ctx.saveChat?.();
     } catch (err) {
       saveWarning = '自动存档失败，请手动保存聊天或稍后重试：' + (err?.message || err);
-      console.warn('[阿一串经济学 v1.0.0] ' + saveWarning);
+      console.warn('[阿一串经济学 v1.0.1] ' + saveWarning);
     }
 
     if (redraw && nextMoney !== null && typeof th?.refreshOneMessage === 'function') {
       try { await th.refreshOneMessage(id); } catch (err) {
-        console.warn('[阿一串经济学 v1.0.0] 重绘楼层状态栏失败：', err);
+        console.warn('[阿一串经济学 v1.0.1] 重绘楼层状态栏失败：', err);
       }
     }
     return { book: bookCopy, nextMoney, saveWarning };
@@ -2294,7 +2687,7 @@ function mount() {
       while (i > 0 && messages[i - 1]?.role === 'assistant') i--;
       messages.splice(i, 0, { role: 'system', content: report.presented });
     } catch (e) {
-      console.warn('[阿一串经济学 v1.0.0] 本轮沿用常识价。', e?.message || e);
+      console.warn('[阿一串经济学 v1.0.1] 本轮沿用常识价。', e?.message || e);
     }
   });
 
@@ -3067,7 +3460,7 @@ function openPanel() {
   const surface = doc.createElement('div');
   ui.append(surface);
   const root = surface.attachShadow({ mode: 'open' });
-  root.innerHTML = `<style>${PANEL_CSS}</style><main><header><div class="brand"><span class="brand-seal">€</span><h2>阿一串经济学</h2><span class="ver-pill">v1.0</span></div><div class="head-actions"><button id="themeBtn" type="button" class="chip"></button><button id="close" type="button">关闭</button></div></header><div class="status-strip" id="strip"></div><nav></nav><article></article><output role="status" aria-live="polite"></output></main>`;
+  root.innerHTML = `<style>${PANEL_CSS}</style><main><header><div class="brand"><span class="brand-seal">€</span><h2>阿一串经济学</h2><span class="ver-pill">v${VERSION}</span></div><div class="head-actions"><button id="themeBtn" type="button" class="chip"></button><button id="close" type="button">关闭</button></div></header><div class="status-strip" id="strip"></div><nav></nav><article></article><output role="status" aria-live="polite"></output></main>`;
 
   const el = (tag, text) => { const x = doc.createElement(tag); if (text != null) x.textContent = text; return x; };
   const area = root.querySelector('article'), nav = root.querySelector('nav'), status = root.querySelector('output');
@@ -3875,7 +4268,7 @@ function openPanel() {
 
       // 4. 极简版本栏（无原理参数）
       const infoCard = wrap(subBody, 'card');
-      add(infoCard, 'div', '阿一串经济学 · 正式版 v1.0').className = 'setting-title';
+      add(infoCard, 'div', '阿一串经济学 · 正式版 v' + VERSION).className = 'setting-title';
 
       function syncPrefStates() {
         bLight.setAttribute('aria-selected', String(currentTheme === 'light'));
