@@ -1,10 +1,10 @@
-// 《命定之诗》阿一串经济学 v1.0.1 正式版
+// 《命定之诗》阿一串经济学 v1.0.2 测试版
 // 本地同步计价、名下产业账本与快捷精算台（单文件自包含，兼容本地导入与云端加载）。
 
 (() => {
 'use strict';
 
-const VERSION = '1.0.1';
+const VERSION = '1.0.2';
 const LEDGER = 'ayc_economy_v2';
 const ENTRY_STORAGE_KEY = 'ayc_economy_entry';
 const HOOK_KEY = Symbol.for('ayc.economy.v2');
@@ -420,9 +420,13 @@ function work(a, p, d, reg, lenient) {
   return out;
 }
 
+const CAP_RETURN_TIER = ['0.14', '0.12', '0.10', '0.08', '0.06'];
+const CAP_MARKET_BOOST = { 民生: '0.85', 撮合: '0.95', 行会: '1', 专利: '1.3', 特许: '1.45' };
+const ADV_STORY_MIN = -50, ADV_STORY_MAX = 200, ADV_DELTA_LIMIT = 30, ADV_CHAIN_MAX = 30;
+
 function business(a, d, reg) {
   check(Array.isArray(d.staff) && d.staff.length && d.staff.length <= 100, '请填1～100个岗位组');
-  let W = ZERO, H = ZERO, investment = ZERO, ownerW = ZERO, dep = ZERO;
+  let W = ZERO, H = ZERO, investment = ZERO, ownerW = ZERO, dep = ZERO, capBaseMonthly = ZERO;
   const staffSummary = [];
   for (const row of d.staff) {
     const p = profiles.get(d.industry || resolve(row.category) || '金属锻造');
@@ -438,13 +442,27 @@ function business(a, d, reg) {
     const wg = monthly.mul(count);
     W = W.add(wg); H = H.add(wg.mul(c.M.sub(1))); investment = investment.add(wg.mul(c.K).mul(12));
     dep = dep.add(wg.mul(c.D)); ownerW = ownerW.add(monthly.mul(oc));
+    const capRate = num(CAP_RETURN_TIER[ti] || '0.06').mul(CAP_MARKET_BOOST[c.market] || '1');
+    capBaseMonthly = capBaseMonthly.add(wg.mul(c.K).mul(capRate));
     staffSummary.push(`${TIERS[ti]}·${skName}${d.industry ? c.job : p.name}×${count.show()}人`);
   }
   const x = H.div(W), K = investment.div(W.mul(12)), keep = K.add(.5).div(K.add(.5).add(x.mul(3)));
-  const pi = keep.mul(H); const ratio = nonneg(d.k ?? 1, '产权管理比例');
-  const manager = own(d, 'managerSalary') ? nonneg(d.managerSalary, '管理人合同薪水') : pi.div(ratio.add(1));
+  const piLaborBase = keep.mul(H);
+  const storyAdvPct = clampNum(d.advantagePct ?? 0, ADV_STORY_MIN, ADV_STORY_MAX);
+  const chainAdvPct = clampNum(d.chainPct ?? 0, 0, ADV_CHAIN_MAX);
+  const totalAdvPct = storyAdvPct.add(chainAdvPct);
+  const advMult = num(1).add(totalAdvPct.div(100));
+  const piLabor = piLaborBase.mul(advMult);
+  const piCap = capBaseMonthly.mul(advMult);
+  const pi = piLabor.add(piCap);
+  const ratio = nonneg(d.k ?? 1, '产权管理比例');
+  const manager = own(d, 'managerSalary')
+    ? nonneg(d.managerSalary, '管理人合同薪水')
+    : piLabor.div(ratio.add(1)).add(piCap.mul('0.2'));
   const owner = pi.sub(manager);
   const months = investment.div(dep);
+  const selfAnnualPct = investment.cmp(0) > 0 ? pi.mul(1200).div(investment).show(1) + '%' : '—';
+  const ownerAnnualPct = investment.cmp(0) > 0 ? owner.mul(1200).div(investment).show(1) + '%' : '—';
   return {
     品目: a.item || '产业月结', 类目: '产业月结', ...reg.tag,
     [businessExact]: owner.add(d.ownerManages ? manager : 0).add(ownerW),
@@ -452,6 +470,9 @@ function business(a, d, reg) {
     编制前提: staffSummary.join(' + '),
     月生产工资池: W.show(2), 加权M: x.add(1).show(4), 加权K: K.show(4),
     固定投资: investment.show(2), 月折旧: dep.show(2), 经营毛份额: H.show(2),
+    资本基础月回报: piCap.show(2),
+    剧情优势百分数: storyAdvPct.show(), 产业链协同百分数: chainAdvPct.show(), 产业优势总计: totalAdvPct.show() + '%',
+    全资自管年化: selfAnnualPct, 托管产权年化: ownerAnnualPct,
     可分经营净额: pi.show(2), 管理人报酬: manager.show(2), 老板产权净收益: owner.show(2),
     本人生产工资: ownerW.show(2), 全资老板月所得: owner.add(d.ownerManages ? manager : 0).add(ownerW).show(2)
   };
@@ -1677,91 +1698,67 @@ function splitUserClauses(user) {
     .filter(Boolean);
 }
 
-// ==================== NLU v2 原型：Intl.Segmenter + Trie 词界粘合 + 小句槽位框架 + 中心词根归类 ====================
+// ==================== v1.0.2 成熟中文 NLU 混合架构（PrefixTrie + Intl.Segmenter + 局部小句槽框架 + 头名词词根分类） ====================
 
+// 1) 标准中文分词（浏览器/Node 原生 ICU Intl.Segmenter，零外链依赖、毫秒级延迟）
+const zhSegmenter = (typeof Intl !== 'undefined' && typeof Intl.Segmenter === 'function')
+  ? new Intl.Segmenter('zh-CN', { granularity: 'word' })
+  : null;
+
+// 2) 高效前缀树（Prefix Trie）：统一承载「领域词库 + 动作谓语 + 粘合防误拆保护词」，O(n) 最长优先匹配
 class PrefixTrie {
   constructor() { this.root = Object.create(null); }
-  insert(word, payload) {
-    if (!word) return;
+  insert(word, info) {
     let node = this.root;
-    for (let i = 0; i < word.length; i++) {
-      const ch = word[i];
-      node = node[ch] || (node[ch] = Object.create(null));
-    }
-    if (!node.$ || (payload.prio || 0) >= (node.$.prio || 0)) {
-      node.$ = payload;
-    }
+    for (const ch of word) node = node[ch] || (node[ch] = Object.create(null));
+    if (!node.$ || (info.prio || 0) >= (node.$.prio || 0)) node.$ = { word, info };
   }
-  longestMatch(text, start) {
+  longestMatch(str, start) {
     let node = this.root, best = null;
-    for (let i = start; i < text.length; i++) {
-      node = node[text[i]];
+    for (let i = start; i < str.length; i++) {
+      node = node[str[i]];
       if (!node) break;
-      if (node.$) best = { end: i + 1, word: text.slice(start, i + 1), info: node.$ };
+      if (node.$) best = { word: node.$.word, info: node.$.info, end: i + 1 };
     }
     return best;
   }
 }
 
-const zhSegmenter = (typeof Intl !== 'undefined' && typeof Intl.Segmenter === 'function')
-  ? new Intl.Segmenter('zh-CN', { granularity: 'word' })
-  : null;
-
 const nluTrie = new PrefixTrie();
-
-// 1) 装载 2,100+ 精确领域商品词典进入前缀树
 for (const [w, cat] of dictionary.entries()) {
-  const grp = WORD_TO_MULTI_GROUP.get(w) || null;
-  nluTrie.insert(w, { kind: 'ITEM', cat, group: grp, prio: grp ? 3 : 2 });
+  nluTrie.insert(w, { kind: 'ITEM', cat, prio: 3 });
+}
+for (const [w, grp] of WORD_TO_MULTI_GROUP.entries()) {
+  nluTrie.insert(w, { kind: 'ITEM', cat: MULTI_SENSE_GROUPS[grp]?.defaultCat || '金属锻造', group: grp, prio: 4 });
 }
 
-// 2) 补充常见复合地产与西幻高频统称词（避免被拆碎）
-for (const w of ['宅邸', '府邸', '官邸', '祖宅', '老宅', '旧宅', '庄园', '庭院', '别墅', '铺面', '商铺', '店面']) {
-  nluTrie.insert(w, { kind: 'ITEM', cat: '房产', group: 'building', prio: 3 });
-}
-for (const w of ['药材', '草药', '普通药材', '基础药材']) {
-  nluTrie.insert(w, { kind: 'ITEM', cat: '常规农矿木草', group: null, prio: 2 });
-}
-for (const w of ['魔药材', '灵草', '魔草']) {
-  nluTrie.insert(w, { kind: 'ITEM', cat: '野外魔材', group: null, prio: 2 });
-}
-for (const w of ['食材', '好食材', '菜肴', '午饭', '午餐', '晚饭', '晚餐', '酒席', '宴席', '大餐']) {
-  nluTrie.insert(w, { kind: 'ITEM', cat: '餐饮加工', group: null, prio: 2 });
-}
-for (const w of ['潜行装备', '夜行衣', '夜行外罩', '潜行外罩', '隐匿斗篷', '防寒行装']) {
-  nluTrie.insert(w, { kind: 'ITEM', cat: '皮布护甲', group: null, prio: 3 });
-}
-for (const w of ['整蛊道具', '易容道具', '伪装道具', '喷雾匣', '奇物道具']) {
-  nluTrie.insert(w, { kind: 'ITEM', cat: '炼金道具', group: null, prio: 3 });
-}
-for (const w of ['留影道具', '留影器', '留影炼金道具', '留影水晶']) {
-  nluTrie.insert(w, { kind: 'ITEM', cat: '魔炼附魔', group: null, prio: 4 });
-}
-
-// 3) 装载「不可拆粘合保护词」（彻底消灭“别墅→别”、“雇佣兵→雇”、“搞丢→搞”、“整理→整”、“便宜了→便宜”误拆）
-for (const w of [
+// 3) 装载「不可拆粘合保护词」（彻底消灭“别墅→别”、“雇佣兵/雇主→雇”、“搞丢→搞”、“整理/整个→整”、“没必要把→要把”、“便宜了→便宜”误拆）
+const GLUE_SAFE_WORDS = [
   '咖啡馆', '茶馆', '饭馆', '餐馆', '酒馆', '旅馆', '妓院', '书店', '药店', '武器店', '防具店', '交易行', '商行', '拍卖行',
-  '雇佣兵', '拍卖场', '拍卖会', '买卖', '做买卖', '好生意', '谈生意', '没生意', '没什么生意',
+  '雇佣兵', '雇主', '拍卖场', '拍卖会', '买卖', '做买卖', '好生意', '谈生意', '没生意', '没什么生意',
   '别人', '别处', '别的', '别致', '别样', '别离', '别扭', '别针', '分别', '区别', '特别', '告别', '鉴别', '派别', '级别', '性别',
-  '整理', '整顿', '整齐', '整个', '整整', '整蛊', '整体', '整夜', '整天', '整月',
-  '搞丢', '搞错', '搞砸', '搞半天', '搞不好', '搞鬼', '搞清楚', '搞明白',
+  '整理', '整顿', '整齐', '整洁', '整个', '整整', '整蛊', '整体', '整夜', '整天', '整月', '整年', '整套',
+  '必要', '没必要', '有必要', '不必', '需要', '想要', '正要', '将要',
+  '搞丢', '搞错', '搞砸', '搞半天', '搞不好', '搞鬼', '搞清楚', '搞明白', '搞定',
   '卖萌', '卖弄', '卖力', '卖命', '卖乖', '卖关子', '卖破绽', '出卖', '背叛出卖',
   '买不起', '买不到', '卖不出', '卖不掉', '占便宜', '讨便宜', '便宜了'
-]) {
+];
+for (const w of GLUE_SAFE_WORDS) {
   if (!dictionary.has(w)) nluTrie.insert(w, { kind: 'GLUE_SAFE', prio: 5 });
 }
+const GLUE_SAFE_MASK_RE = new RegExp(GLUE_SAFE_WORDS.slice().sort((a, b) => b.length - a.length).join('|'), 'g');
 
-// 4) 装载核心交易动作谓语进入前缀树
+// 4) 装载核心交易动作谓语进入前缀树（移除战斗高频词裸「出手」，保留明确出售短语；新增「选购」「打包起来」）
 const ACTION_LEXICON = [
-  ['BUY',    ['购买', '采购', '采买', '添置', '置办', '买下', '买点', '买些', '去买', '想买', '要买', '再买', '顺便买', '盘下', '买']],
-  ['SELL',   ['卖掉', '卖给', '出售', '出手', '脱手', '变卖', '典当', '销赃', '回收', '收购', '转手卖', '拿去卖', '卖']],
+  ['BUY',    ['购买', '采购', '采买', '选购', '添置', '置办', '买下', '买点', '买些', '去买', '想买', '要买', '再买', '顺便买', '盘下', '打包起来', '给我打包', '一并打包', '买']],
+  ['SELL',   ['卖掉', '卖给', '出售', '出手卖', '脱手', '变卖', '典当', '销赃', '回收', '收购', '转手卖', '拿去卖', '卖']],
   ['REPAIR', ['修理', '维修', '修补', '修缮', '保养', '打磨', '开刃', '重铸', '翻新', '修好']],
-  ['RENT',   ['租用', '租借', '包租', '包车', '租车', '包船', '租船', '包艇', '租房', '租铺', '借炉', '借用', '投宿', '住店', '开房', '租']],
+  ['RENT',   ['租用', '租借', '租住', '包租', '包车', '租车', '包船', '租船', '包艇', '租房', '租铺', '借炉', '借用', '投宿', '住店', '开房', '租']],
   ['HIRE',   ['雇佣', '聘请', '招募', '招聘', '招收', '请一位', '雇一位', '招个', '雇']],
   ['JOB',    ['找工作', '找份工作', '找一份工作', '找份别的工作', '找一份别的工作', '打工', '应聘', '求职', '谋生']],
   ['REG',    ['公会注册', '注册冒险者', '登记成', '注册成']],
   ['DEPOSIT',['交定金', '付定金', '给定金', '交订金', '付订金', '付押金', '交押金', '结账', '买单', '付钱', '付款']],
-  ['DINE',   ['请客吃饭', '吃顿好的', '吃一顿', '吃顿饭', '下馆子', '点菜']],
+  ['DINE',   ['请客吃饭', '吃顿好的', '吃一顿', '吃顿饭', '吃个晚餐', '吃个午饭', '吃晚餐', '吃午餐', '吃点甜品', '吃甜点', '下馆子', '点菜']],
   ['QUOTE',  ['多少钱', '什么价', '怎么卖', '怎么收费', '怎么收钱', '值多少钱', '值几个钱', '报价', '报个价', '估价', '估值', '核价', '算价', '计价', '试算', '精算', '开个价', '工费怎么算', '工费多少', '船票怎么算', '怎么算钱']]
 ];
 for (const [act, list] of ACTION_LEXICON) {
@@ -1791,13 +1788,23 @@ function tokenizeClause(s) {
     const tm = nluTrie.longestMatch(s, i);
     const sb = segBounds.get(i);
 
-    if (tm && (tm.word.length >= 2 || !sb || sb.end === i + 1)) {
+    if (tm && (tm.word.length >= 2 || !sb || sb.end === i + 1 || (tm.info.kind === 'ACT' && sb.end === i + 2 && /^[一二两三四五六七八九十几半个瓶把件套副张本些点了过着]$/.test(s[i + 1])))) {
       tokens.push({ text: tm.word, pos: i, end: tm.end, ...tm.info });
       i = tm.end;
       continue;
     }
     if (sb) {
       const segText = s.slice(i, sb.end);
+      // 防止 Intl.Segmenter 将「就买/只买/先卖/都租」等「副词+单字核心动词」粘合成单一 WORD 而吞掉核心交易动词
+      if (segText.length === 2 && /^[就只先再都才来去刚又还也]$/.test(segText[0])) {
+        const subAct = nluTrie.longestMatch(s, i + 1);
+        if (subAct && subAct.end === i + 2 && subAct.info.kind === 'ACT') {
+          tokens.push({ text: segText[0], pos: i, end: i + 1, kind: 'WORD' });
+          tokens.push({ text: subAct.word, pos: i + 1, end: i + 2, ...subAct.info });
+          i = i + 2;
+          continue;
+        }
+      }
       tokens.push({ text: segText, pos: i, end: sb.end, kind: sb.isWord ? 'WORD' : 'PUNCT' });
       i = sb.end;
       continue;
@@ -1811,14 +1818,20 @@ function tokenizeClause(s) {
 // 6) 中心词根分类表（Head-Noun Taxonomy）——仅在当前小句具备有效交易/求职/核价框架时激活兜底
 const HEAD_NOUN_RULES = [
   { re: /(?:潜行|夜行|隐匿|伪装|防寒|轻便|刺客|游侠|盗贼).{0,3}(?:装备|行装|行头|外罩|罩衫|衣|服|斗篷)/g, cat: '皮布护甲', prio: 3 },
-  { re: /(?:附魔|魔导|魔法|元素|秘银|符文).{0,4}(?:装备|武器|防具|道具|器皿|水晶|器)/g, cat: '魔炼附魔', prio: 3 },
+  { re: /(?:附魔|魔导|魔法|元素|秘银|符文|恒温).{0,4}(?:装备|武器|防具|道具|器皿|水晶|炖锅|锅|壶|器)/g, cat: '魔炼附魔', prio: 3 },
   { re: /(?:[^\s，,。；;！!？?、的这那枚颗把件个副套瓶张本]{0,4})?(?:留影|录音|传讯|照明|恒温|探测|占卜|窥视|投影).{0,3}(?:水晶|道具|器|石|匣)/g, cat: '魔炼附魔', prio: 4 },
   { re: /(?:整蛊|易容|伪装|迷幻|催眠|烟雾|闪光|炼金).{0,4}(?:道具|喷雾|药粉|炸弹|匣|器皿|瓶)/g, cat: '炼金道具', prio: 3 },
   { re: /(?:星铜|琉璃|玻璃|蒸馏|实验|炼金).{0,4}(?:器皿|器具|器材|工具|瓶)/g, cat: '炼金道具', prio: 3 },
+  { re: /(?:奥数|奥术|魔导|金银|魔法|秘银|星尘|元素)?.{0,3}粉尘|(?:高级|高阶|稀有|魔兽|魔导)材料/g, cat: '野外魔材', prio: 3 },
   { re: /(?:魔|灵|深海|高阶|稀有|龙|妖).{0,4}(?:药材|材料|矿石|草药|晶石)/g, cat: '野外魔材', prio: 3 },
+  { re: /[一二两三四五六七八九十几半\d]+(?:瓶|杯|壶|碗|罐)(?:清水|饮用水|矿泉水|白水|凉水|热水|温水|水)(?!晶|银|泥|果|粉|墨|晶球)/g, cat: '日常常识标品', prio: 4 },
+  { re: /[一二两三四五六七八九十几半\d]+(?:瓶|剂|支|管)(?:[^\s，,。；;！!？?、]{1,5})(?:水|露|饮|液)(?<!墨水|胶水|香水|泪水|汗水|口水)/g, cat: '标准药剂', prio: 3 },
   { re: /(?:药材|草药|香料|矿石|木料|石料|皮料|布料|食材)/g, catFn: w => w === '食材' ? '餐饮加工' : '常规农矿木草', prio: 2 },
+  { re: /(?:海图|星图|地图|古籍|手札|典籍)/g, cat: '杂书', prio: 3 },
+  { re: /(?:发条|炼金|精致|小)?(?:木偶|人偶|玩偶)|(?:木|铜|铁|银|首饰|机关)?匣子?/g, cat: '普通手工', prio: 2 },
+  { re: /(?:炖锅|铁锅|铜锅|汤锅|煎锅|铜壶|铁壶|水壶)/g, cat: '金属锻造', prio: 2 },
   { re: /(?:宅邸|府邸|官邸|祖宅|老宅|旧宅|家宅|庄园|别墅|院落|铺子|商铺|店面|公寓|房产)/g, cat: '房产', group: 'building', prio: 3 },
-  { re: /(?:午饭|午餐|晚饭|晚餐|早饭|早餐|便饭|大餐|盛宴|酒席|宴席|茶点|糕点|甜点)/g, cat: '餐饮加工', prio: 2 },
+  { re: /(?:午饭|午餐|晚饭|晚餐|早饭|早餐|便饭|大餐|盛宴|酒席|宴席|茶点|糕点|甜点|甜品|咖啡|夜宵|宵夜)/g, cat: '餐饮加工', prio: 2 },
   { re: /(?:武器|兵刃|刀剑)/g, cat: '标准剑', prio: 2 },
   { re: /(?:重甲|板甲)/g, cat: '重型全身护甲', prio: 2 },
   { re: /(?:铠甲|铁甲|钢甲|盾牌)/g, cat: '金属护具', prio: 2 },
@@ -1834,12 +1847,12 @@ const STRUCTURAL_SLOT_RULES = [
   },
   {
     name: '求职应聘岗位薪资',
-    re: /(?:找(?:一?份)?(?:别的|长期|包食宿)?[^，,。；;！!？?]{0,12}(?:工作|活计|差事))|(?:招收.{0,6}(?:助手|学徒|伙计|护卫|顾问))|(?:(?:干干|当个?|做个?|应聘|谋一份).{0,6}(?:护卫|保镖|助手|顾问|教师|伙计|店员|学徒|厨师|佣兵))/g,
+    re: /(?:找(?:一?份)?(?:别的|长期|包食宿)?[^，,。；;！!？?]{0,12}(?:工作|活计|差事))|(?:招收[^，,。；;！!？?]{0,18}(?:助手|帮工|学徒|伙计|护卫|顾问|施法者|法师|学者|教授))|(?:(?:干干|当个?|做个?|应聘|谋一份).{0,6}(?:护卫|保镖|助手|顾问|教师|伙计|店员|学徒|厨师|佣兵))/g,
     act: 'JOB', cat: '岗位工资', score: 90
   },
   {
     name: '接取公会委托',
-    re: /接(?:下|取|上)?.{0,6}(?:委托|悬赏)/g,
+    re: /(?:接(?:下|取|上)?|承接).{0,8}(?:委托|悬赏|任务)|(?:把|将).{1,18}(?:委托|任务).{0,4}交给我|签下.{0,6}(?:委托|悬赏)/g,
     act: 'BUY', cat: '公会委托', score: 95
   },
   {
@@ -1851,12 +1864,12 @@ const STRUCTURAL_SLOT_RULES = [
   },
   {
     name: '旅宿入住多晚',
-    re: /住[一二两三四五六七八九十\d]{1,2}个?(?:晚上|晚|夜|天)/g,
+    re: /(?:租?住)[一二两三四五六七八九十\d]{1,2}个?(?:晚上|晚|夜|天)/g,
     act: 'RENT', cat: '房产', group: 'building', score: 92
   },
   {
     name: '邀约正式用餐宴请',
-    re: /请(?:你|自己|大家|她|他|各位)?.{0,8}吃(?:一?顿|顿好的|大餐|午饭|午餐|晚饭|晚餐)|去.{1,12}(?:吃顿好的|吃一?顿饭|吃晚饭|吃午饭|吃饭|下馆子)/g,
+    re: /请(?:你们?[两三几]?个?|你|自己|大家|她|他|各位)?.{0,8}(?:吃(?:一?顿|顿好的|大餐|饭|午饭|午餐|晚饭|晚餐|甜点|甜品|点心|宵夜|夜宵)|喝(?:咖啡|茶|酒))|去.{1,14}(?:吃顿好的|吃一?顿饭?|吃晚饭|吃晚餐|吃午饭|吃午餐|吃点甜品?|吃饭|下馆子|吃点)/g,
     act: 'DINE', cat: '餐饮加工', score: 85
   }
 ];
@@ -1869,12 +1882,10 @@ function maskRelativeModifiers(clause) {
 }
 
 function extractClauseItems(clause, allowHeadFallback = false) {
-  // 排除「去交易行/到商行/在公会厅馆」这类纯粹把场馆当移动目的地的介宾结构（除非明确买下/盘下/建该场馆）
   const cleanedVenue = !/(?:买下|盘下|收购|建|盖|开).{0,4}(?:交易行|商行|撮合厅)/.test(clause)
     ? clause.replace(/(?:去|到|在|往|进|回)(?:交易行|商行|公会厅馆|撮合厅)/g, m => '□'.repeat(m.length))
     : clause;
   const baseHits = hitsIn(cleanedVenue).map(h => {
-    // 剥离旧后缀正则偶然吞入的句首量词（如「枚古怪探测水晶」->「古怪探测水晶」），避免量词虚增跨度压倒功能词根
     const mClf = h.word.match(/^(?:[一两二三四五六七八九十百千万几半]+)?[枚颗株根支条只道口顶面盏尊](?=.{2,})/);
     if (mClf && !dictionary.has(h.word)) {
       const cut = mClf[0].length;
@@ -1884,7 +1895,6 @@ function extractClauseItems(clause, allowHeadFallback = false) {
   });
   if (!allowHeadFallback) return baseHits;
 
-  // 将精确词典候选与中心词根候选统一纳入「最长跨度优先（Longest-Span Wins）」归并，杜绝「深海魔药材」被腰斩为「深海魔药」
   const cands = [...baseHits];
   for (const rule of HEAD_NOUN_RULES) {
     rule.re.lastIndex = 0;
@@ -1918,7 +1928,6 @@ function parseUserSentences(user) {
     units.push({ text: om[1].trim(), isOoc: true });
   }
   const rest = user.replace(oocRe, '。');
-  // 按句末标点及小说对话双引号切分独立话语单元，彻底隔离旁白动作与角色台词
   const rawSents = rest.split(/[。！？!?\n“”"「」]+/).map(x => x.trim()).filter(Boolean);
   for (const st of rawSents) {
     units.push({ text: st, isOoc: false });
@@ -1927,8 +1936,10 @@ function parseUserSentences(user) {
 }
 
 const PURE_PROP_ACTION_RE = /(?:整理|理了理|摸了摸|抚过|摩挲|握着|握紧|提着|提起|举起|拔出|插回|收起|收回|戴上|戴稳|戴好|摘下|脱下|穿上|披着|披上|端着|捧着|塞进|揣进|掏出|拿出|取出|递给|交给|还给|送给|献给|擦了擦|拍了拍|按了按)/;
-const COUNTERFACTUAL_WISH_RE = /^(?:要是|如果|假如).{1,18}(?:就好了|该多好|多好啊?)$/;
+const COUNTERFACTUAL_WISH_RE = /^(?:要是|如果|假如|若是).{1,18}(?:就好了|该多好|多好啊?)$/;
 const NEGATED_ACTION_RE = /(?:不买|不卖|不要|不用|不必|无需|没钱买|买不起|买不到|先不买|不想买|没有卖|没卖|不打算买)/;
+const NO_MONEY_PHRASE_RE = /(?:没有|没剩|没带|缺|差|花光|剩不了|实在没有|根本没有)多少钱/;
+const ABSTRACT_POLISH_RE = /(?:实力|技艺|心性|时间|实践|经验|技巧|功夫|境界|剑术|法术|演技).{0,10}打磨|打磨.{0,6}(?:实力|技艺|心性|经验|技巧|功夫|境界)/;
 
 function analyzeClauseFrame(cl, parentSent, isOoc, shopCtxPts, sentVoc = null) {
   if (!cl) return null;
@@ -1940,10 +1951,12 @@ function analyzeClauseFrame(cl, parentSent, isOoc, shopCtxPts, sentVoc = null) {
   }
 
   const masked = maskRelativeModifiers(cl);
+  const glueMasked = masked.replace(GLUE_SAFE_MASK_RE, m => '□'.repeat(m.length));
   const tokens = tokenizeClause(masked);
 
-  // 1) 显式问价 / 算价短语
-  const askHit = masked.match(CALC_PRICE_RE)?.[0] || masked.match(DIRECT_PRICE_RE)?.[0] || masked.match(PHRASE_RE)?.[0];
+  // 1) 显式问价 / 算价短语（排除「没有多少钱」这类自述财力句）
+  const askSource = NO_MONEY_PHRASE_RE.test(masked) ? masked.replace(NO_MONEY_PHRASE_RE, m => '□'.repeat(m.length)) : masked;
+  const askHit = askSource.match(CALC_PRICE_RE)?.[0] || askSource.match(DIRECT_PRICE_RE)?.[0] || askSource.match(PHRASE_RE)?.[0];
   if (askHit && !/(?:曾经|以前|昨天).{0,4}(?:问过|算过|报过)/.test(cl)) {
     const isResale = /回收|收购|卖给(?!我|咱)|出售|二手|脱手|肯出多少/.test(cl);
     const isRepair = /修|修理|维修|修补|保养|工费/.test(cl) && /修|磨|补|保养/.test(parentSent);
@@ -1996,16 +2009,16 @@ function analyzeClauseFrame(cl, parentSent, isOoc, shopCtxPts, sentVoc = null) {
 
   // 4) 营地自修/自炼/自磨
   const isSelfWork = (SELF_CRAFT_RE.test(masked) || /(?:自己|自行|亲自|随身).{0,8}(?:打磨|磨剑|磨刀|开刃|保养)/.test(masked))
-    && !/卖|出售|出手|回收/.test(masked);
+    && !/卖|出售|出手卖|回收/.test(masked);
   if (isSelfWork) {
     return { score: 0, passed: false, act: 'SELF', items: [], detail: '自行修造（非交易）' };
   }
 
   // 5) 分词 Token 流提取主干交易谓语槽
   const actToken = tokens.find(t => t.kind === 'ACT' || t.act);
-  const strongOrder = collectSpans(ACQ_STRONG_RE, masked);
-  const mildOrder = collectSpans(ACQ_MILD_RE, masked);
-  const inquireOrder = collectSpans(ACQ_INQUIRE_RE, masked);
+  const strongOrder = collectSpans(ACQ_STRONG_RE, glueMasked);
+  const mildOrder = collectSpans(ACQ_MILD_RE, glueMasked);
+  const inquireOrder = collectSpans(ACQ_INQUIRE_RE, glueMasked);
   const localVocs = collectSpans(MERCHANT_VOCATIVE_RE, cl);
   const vocs = localVocs.length ? localVocs : (sentVoc ? [sentVoc] : []);
 
@@ -2016,7 +2029,6 @@ function analyzeClauseFrame(cl, parentSent, isOoc, shopCtxPts, sentVoc = null) {
     const before = masked.slice(Math.max(0, actToken.pos - 10), actToken.pos);
     const after = masked.slice(actToken.end, actToken.end + 6);
     if (PAST_PREFIX_RE.test(before) || PAST_SUFFIX_RE.test(after)) {
-      // 例外：「把祖传的宅邸卖了大概能偿清哪些欠款」「把魔药卖掉」中「卖了/卖掉」是处置态而非历史回忆！
       const isDisposal = /把.{1,16}卖了/.test(masked);
       if (!isDisposal) {
         primaryAct = '';
@@ -2027,17 +2039,36 @@ function analyzeClauseFrame(cl, parentSent, isOoc, shopCtxPts, sentVoc = null) {
       primaryAct = '';
       triggerWord = '';
     }
+    // 排除抽象隐喻性「打磨」（如「实力需要更多时间和实践去打磨」）
+    if (actToken.text === '打磨' && ABSTRACT_POLISH_RE.test(parentSent) && !extractClauseItems(cl, false).some(x => x.word !== '打磨')) {
+      return { score: 0, passed: false, act: 'PROP_NARR', items: [], detail: '抽象隐喻打磨（非维修）' };
+    }
+    // 排除财力自述句里的「多少钱」
+    if (actToken.text === '多少钱' && NO_MONEY_PHRASE_RE.test(masked)) {
+      primaryAct = '';
+      triggerWord = '';
+    }
   }
 
   if (primaryAct === 'SELL' && /(?:卖|出售|让|转)给(?:我|咱|我们|本小姐|少爷|老夫)/.test(cl)) {
     primaryAct = 'BUY';
   }
 
-  const hasLocalHypo = /(?:如果|要是|假如|倘若|听说|据说|本来想|曾经)/.test(masked);
+  const hasLocalHypo = /(?:如果|要是|假如|倘若|若是|若非|听说|据说|本来想|曾经)/.test(masked);
 
   if (primaryAct && !hasLocalHypo) {
     const isResale = (primaryAct === 'SELL' || /回收|收购|卖给(?!我|咱)|出售|二手|脱手/.test(cl)) && !/(?:卖|出售|让|转)给(?:我|咱|我们)/.test(cl);
     const items = extractClauseItems(cl, true);
+    // 动词内在默认品类兜底（如「吃一顿」→餐饮加工，「招收施法者/工作」→岗位工资，「公会注册」→公会注册）
+    if (!items.length) {
+      if (primaryAct === 'DINE') {
+        items.push({ cat: '餐饮加工', word: triggerWord, pos: 0, end: triggerWord.length, group: null, dedupeKey: '餐饮加工', priority: 2 });
+      } else if (primaryAct === 'JOB' || (primaryAct === 'HIRE' && /施法者|法师|学者|教授|助手|帮工|学徒|女仆|护卫|佣兵|工匠|人手|工作/.test(parentSent))) {
+        items.push({ cat: '岗位工资', word: triggerWord, pos: 0, end: triggerWord.length, group: null, dedupeKey: '岗位工资', priority: 2 });
+      } else if (primaryAct === 'REG') {
+        items.push({ cat: '公会注册', word: triggerWord, pos: 0, end: triggerWord.length, group: null, dedupeKey: '公会注册', priority: 2 });
+      }
+    }
     return {
       score: 100,
       passed: true,
@@ -2056,7 +2087,7 @@ function analyzeClauseFrame(cl, parentSent, isOoc, shopCtxPts, sentVoc = null) {
   }
 
   const rawItems = extractClauseItems(cl, Boolean(strongOrder.length || vocs.length));
-  const topicItems = extractClauseItems(cl, true); // 供同句后半截主干谓语（如「这批深海魔药材留着没用，全部卖掉」「伯爵府邸若抛售，买下要多少钱」）回溯前置话题宾语！
+  const topicItems = extractClauseItems(cl, true);
   const deictics = collectSpans(DEICTIC_RE, masked);
   const targets = rawItems.length ? rawItems : deictics;
 
@@ -2098,7 +2129,6 @@ function analyzeClauseFrame(cl, parentSent, isOoc, shopCtxPts, sentVoc = null) {
   }
 
   if (!hasLocalHypo && (acqSpans.length || vocs.length) && shopCtxPts > 0) {
-    // 仅有招呼而无任何点单/询货动词时（如铁匠铺里问「老板，这把骑士剑是什么来历？」），场景加成上限收缩为 12 分，避免寒暄/问背景故事越界
     const effShopPts = acqSpans.length > 0 ? shopCtxPts : Math.min(12, shopCtxPts);
     score += effShopPts;
     notes.push(`场景+${effShopPts}`);
@@ -2231,7 +2261,7 @@ function scan(input, messages = []) {
   if (!hits.length) {
     const checkSpan = bestSentText || user;
     const hasPronoun = /(?:这|那)[一两二三四五六七八九十几半]?[把件套副瓶本张个条座辆架艘匹份间]|这个|那个|这玩意儿?|那玩意儿?|这东西|那东西|它|上述|刚才|上面|前面|前述|同款|一样|再来|再做|上一位/.test(checkSpan);
-    const isShortQuery = /^(?:请|帮我|麻烦|给我|老板|店主|掌柜|再|重新|精确|一下|算算|算一下|算价|计价|核价|报价|估价|询价|问价|多少钱|什么价|怎么卖|值几个钱|算我多少|肯出多少|便宜点|打个折|[啊呢呀吧，。！？?！\s])+$/u.test(checkSpan);
+    const isShortQuery = /^(?:请|帮我|麻烦|给我|一并|全部|都|老板|店主|掌柜|再|重新|精确|一下|算算|算一下|算价|计价|核价|报价|估价|询价|问价|多少钱|什么价|怎么卖|值几个钱|算我多少|肯出多少|便宜点|打个折|打包起来|打包|包起来|结账|买单|要了|买了|[啊呢呀吧，。！？?！\s])+$/u.test(checkSpan);
     if (!hasPronoun && !isShortQuery) return done('未识别交易标的。');
 
     if (focalNarrItems.length) {
@@ -2342,7 +2372,39 @@ function legacyJob(row) {
   if (!p) return '随产业';
   return jobs[typeof p.job === 'function' ? p.job(gradeIndex(row.tier)) : p.job];
 }
-function shopQuote(shop) {
+const CHAIN_LINKS = [
+  { id: 'raw_supply', pct: 15, label: '原料直供链', a: ['常规农矿木草'], b: ['金属锻造', '普通手工', '餐饮加工', '砖木精筑'] },
+  { id: 'magic_loop', pct: 20, label: '魔材炼金闭环', a: ['野外魔材'], b: ['魔炼附魔', '专业诊疗', '大型魔导载具'] },
+  { id: 'trade_logistics', pct: 15, label: '产销物流协同', a: ['金属锻造', '普通手工', '魔炼附魔', '大型魔导载具', '砖木精筑', '野外魔材', '常规农矿木草', '餐饮加工', '技能练习书'], b: ['固定撮合厅馆', '车马内河', '列车远洋客运', '浮空承运'] },
+  { id: 'security_escort', pct: 10, label: '武装护航协同', a: ['佣兵安保'], b: ['野外魔材', '车马内河', '列车远洋客运', '浮空承运', '固定撮合厅馆', '欢场服务'] },
+  { id: 'hospitality_bundle', pct: 10, label: '食宿文娱联动', a: ['客房'], b: ['餐饮加工', '欢场服务'] }
+];
+
+function computeChainSynergy(shop, allShops = []) {
+  const selfInd = canonicalIndustryId(shop?.industry || shop?.staff?.[0]?.category);
+  const others = (Array.isArray(allShops) ? allShops : []).filter(s => s && (shop?.id ? s.id !== shop.id : s.name !== shop?.name));
+  if (!others.length) return { pct: 0, links: [] };
+  let pct = 0;
+  const links = [];
+  for (const rule of CHAIN_LINKS) {
+    let partner = null;
+    if (rule.a.includes(selfInd)) partner = others.find(o => rule.b.includes(canonicalIndustryId(o.industry || o.staff?.[0]?.category)));
+    else if (rule.b.includes(selfInd)) partner = others.find(o => rule.a.includes(canonicalIndustryId(o.industry || o.staff?.[0]?.category)));
+    if (partner) {
+      pct += rule.pct;
+      links.push({ label: rule.label, pct: rule.pct, partner: partner.name });
+    }
+  }
+  return { pct: Math.min(ADV_CHAIN_MAX, pct), links };
+}
+
+function clampStoryAdv(v) {
+  const n = Number(v);
+  if (!Number.isFinite(n)) return 0;
+  return Math.max(ADV_STORY_MIN, Math.min(ADV_STORY_MAX, Math.round(n)));
+}
+
+function shopQuote(shop, allShops = []) {
   check(shop.name.trim() && shop.name.length <= 50, '请填 1～50 字的产业名');
   check(Number.isInteger(+shop.day) && +shop.day >= 1 && +shop.day <= 28, '收账日限 1～28 日');
   let owners = 0;
@@ -2352,18 +2414,26 @@ function shopQuote(shop) {
     owners += Number(row.ownCount);
   }
   check(owners <= 1, '老板只能计入一个生产岗位。人数已包含老板本人。');
-  return runSingle({ category: '产业月结', regionPct: shop.regionPct, details: { industry: shop.industry, staff: shop.staff, ownerManages: shop.manages } });
+  const syn = computeChainSynergy(shop, allShops);
+  const storyAdv = clampStoryAdv(shop.advantagePct ?? 0);
+  const r = runSingle({
+    category: '产业月结',
+    regionPct: shop.regionPct,
+    details: { industry: shop.industry, staff: shop.staff, ownerManages: shop.manages, advantagePct: storyAdv, chainPct: syn.pct }
+  });
+  r._synergy = syn;
+  return r;
 }
-function currentDue(shop, date) {
+function currentDue(shop, date, allShops = []) {
   if (!date) return null;
   const last = date.month - (date.day < shop.day ? 1 : 0);
   const count = last - shop.next + 1;
   if (count <= 0) return null;
-  const r = shopQuote(shop), unit = r[businessExact].floor();
+  const r = shopQuote(shop, allShops), unit = r[businessExact].floor();
   return { first: shop.next, last, count, unit, amount: (BigInt(unit) * BigInt(count)).toString(), desc: period(shop.next) + '至' + period(last) };
 }
-function bill(shop, date) {
-  const current = currentDue(shop, date);
+function bill(shop, date, allShops = []) {
+  const current = currentDue(shop, date, allShops);
   const parts = [...(shop.arrears || []), ...(current ? [current] : [])];
   if (!parts.length) return null;
   return {
@@ -2373,32 +2443,128 @@ function bill(shop, date) {
     desc: parts.map(p => p.desc + '（' + p.count + '期 × ' + p.unit + '）').join('、')
   };
 }
-function remodel(target, config, date) {
-  const accrued = currentDue(target, date);
-  if (accrued) { (target.arrears ??= []).push(accrued); target.next = accrued.last + 1; }
-  for (const key of ['name', 'industry', 'day', 'regionPct', 'manages', 'staff']) target[key] = config[key];
+function settleShopAccrued(target, date, allShops = []) {
+  if (!target || !date) return;
+  const accrued = currentDue(target, date, allShops);
+  if (accrued) {
+    (target.arrears ??= []).push(accrued);
+    target.next = accrued.last + 1;
+  }
+}
+function settleAllShopsAccrued(shops, date) {
+  if (!Array.isArray(shops) || !date) return;
+  for (const sh of shops) {
+    try { settleShopAccrued(sh, date, shops); } catch {}
+  }
+}
+function remodel(target, config, date, allShops = []) {
+  const industryChanged = canonicalIndustryId(target.industry) !== canonicalIndustryId(config.industry);
+  if (industryChanged) settleAllShopsAccrued(allShops, date);
+  else settleShopAccrued(target, date, allShops);
+  for (const key of ['name', 'industry', 'day', 'regionPct', 'manages', 'staff', 'advantagePct']) {
+    if (own(config, key)) target[key] = key === 'advantagePct' ? clampStoryAdv(config[key]) : config[key];
+  }
 }
 
 const safeLabel = s => String(s).replace(/[<> \r\n]+/g, ' ').trim().slice(0, 50);
 
-// 单店独立 try/catch，防止某条损坏老数据连带阻断当轮普通物价速查表
+// 极简名录摘要（每店仅占约 15 字，供模型了解玩家名下产业与当前优势）+ 单店独立 try/catch 账单
 function billText(snap, user) {
+  const shops = snap.book?.shops || [];
+  if (!shops.length) return '';
+  const blocks = [];
+  const briefItems = [];
   const lines = [];
-  const explicit = /盘账|月结|收账|分红|收租|调整工坊|名下产业/.test(user);
+  const explicit = /盘账|月结|收账|分红|收租|调整工坊|名下产业|产业链|产业优势/.test(user);
   const valuation = /估值|市值|值多少|值几个钱|能卖多少|卖掉|出售|转让|收购|买下|改造/.test(user);
-  for (const shop of snap.book.shops || []) {
+  for (const shop of shops) {
     try {
-      const askingValue = valuation && (user.includes(shop.name) || /名下产业|名下工坊|我的产业|产业估值/.test(user) || (snap.book.shops.length === 1 && /这家店|这间店|这间工坊|这支佣兵团/.test(user)));
-      const due = bill(shop, snap.date);
+      const syn = computeChainSynergy(shop, shops);
+      const storyAdv = clampStoryAdv(shop.advantagePct ?? 0);
+      const indMeta = industryMeta(shop.industry);
+      const advTag = `剧情优势${storyAdv >= 0 ? '+' : ''}${storyAdv}%` + (syn.pct > 0 ? `｜产业链+${syn.pct}%` : '');
+      briefItems.push(`${safeLabel(shop.name)}(${indMeta.id}｜${advTag})`);
+
+      const askingValue = valuation && (user.includes(shop.name) || /名下产业|名下工坊|我的产业|产业估值/.test(user) || (shops.length === 1 && /这家店|这间店|这间工坊|这支佣兵团/.test(user)));
+      const due = bill(shop, snap.date, shops);
       const notifyDue = due && (explicit || !snap.priorDate || snap.priorDate.month - (snap.priorDate.day < shop.day ? 1 : 0) < due.last);
-      if (askingValue || explicit || notifyDue) lines.push(safeLabel(shop.name) + ' 整体产业参考估值 ' + shopQuote(shop).产业估值);
+      const q = (askingValue || explicit || notifyDue) ? shopQuote(shop, shops) : null;
+      if (q) lines.push(`${safeLabel(shop.name)} 整体产业参考估值 ${q.产业估值}（总优势 ${q.产业优势总计}）`);
       if (notifyDue) lines.push(safeLabel(shop.name) + ' ' + due.desc + '，待收 ' + due.amount);
-      else if (explicit) lines.push(safeLabel(shop.name) + ' 月所得 ' + shopQuote(shop)[businessExact].floor() + '；' + (snap.date ? '下次 ' + period(shop.next) + shop.day + '日' : '游戏日期未识别'));
+      else if (explicit && q) lines.push(safeLabel(shop.name) + ' 月所得 ' + q[businessExact].floor() + '；' + (snap.date ? '下次 ' + period(shop.next) + shop.day + '日' : '游戏日期未识别'));
     } catch (err) {
-      console.warn('[阿一串经济学 v1.0.1] 跳过异常产业条目：', shop?.name, err?.message || err);
+      console.warn('[阿一串经济学 v1.0.2] 跳过异常产业条目：', shop?.name, err?.message || err);
     }
   }
-  return lines.length ? '<名下产业核准账单>\n' + lines.join('\n') + '\n仅作待收或查询；钱袋由玩家在面板确认时更新，正文不得重复记款。\n</名下产业核准账单>' : '';
+  if (briefItems.length) {
+    blocks.push('<名下产业简表>\n' + briefItems.join('；') + '\n</名下产业简表>');
+  }
+  if (lines.length) {
+    blocks.push('<名下产业核准账单>\n' + lines.join('\n') + '\n仅作待收或查询；钱袋由玩家在面板确认时更新，正文不得重复记款。\n</名下产业核准账单>');
+  }
+  return blocks.join('\n');
+}
+
+// 解析模型在幕后区输出的 <ayc_adv shop="..." delta="+15" reason="..."/>（亦兼容 <产业优势 产业="..." 变动="..." 原因="..."/>）
+// 安全规则：① 仅读取 </UpdateVariable> 之后或 <recorder_after_format> 内的幕后区，强制剥离 <gametxt> 正文；
+//          ② 数值须整串匹配，拒绝 +15foo 等畸形值；③ 同楼层同一产业多条标签先汇总再统一限幅 [-30, +30]；④ 精确全名匹配。
+const ADV_TAG_RE = /<(?:ayc_adv|产业优势)(?=[\s/>])([^>]*?)\/?>(?:\s*<\/(?:ayc_adv|产业优势)>)?/gi;
+const normalizeShopName = s => String(s || '').trim().replace(/^[「『《"“'‘]+|[」』》"”'’]+$/g, '').trim();
+
+function extractAdvRegion(text) {
+  if (!text || typeof text !== 'string') return '';
+  let src = text;
+  const uvMatches = [...src.matchAll(/<\/UpdateVariable>/gi)];
+  if (uvMatches.length) {
+    const last = uvMatches.at(-1);
+    src = src.slice(last.index + last[0].length);
+  } else {
+    const raf = src.match(/<recorder_after_format>([\s\S]*?)<\/recorder_after_format>/i);
+    if (raf) src = raf[1];
+  }
+  return src.replace(/<gametxt>[\s\S]*?<\/gametxt>/gi, '');
+}
+
+function parseAdvTags(text) {
+  const region = extractAdvRegion(text);
+  if (!region) return [];
+  const merged = new Map();
+  ADV_TAG_RE.lastIndex = 0;
+  let m;
+  while ((m = ADV_TAG_RE.exec(region)) !== null) {
+    const attrs = m[1] || '';
+    const getAttr = names => {
+      for (const nm of names) {
+        const rm = new RegExp(nm + '\\s*=\\s*(?:"([^"]*)"|\'([^\']*)\'|([^\\s>]+))', 'i').exec(attrs);
+        if (rm) return (rm[1] ?? rm[2] ?? rm[3] ?? '').trim();
+      }
+      return '';
+    };
+    const shop = normalizeShopName(getAttr(['shop', '产业', 'name']));
+    const rawDelta = getAttr(['delta', '变动', 'change', 'val']);
+    const reason = getAttr(['reason', '原因', 'desc']).slice(0, 80);
+    const numMatch = rawDelta.match(/^([+-]?\d+(?:\.\d+)?)%?$/);
+    if (!shop || !numMatch) continue;
+    const rawNum = Math.round(Number(numMatch[1]));
+    if (!Number.isFinite(rawNum) || rawNum === 0) continue;
+    const rec = merged.get(shop) || { shop, rawSum: 0, reasons: [] };
+    rec.rawSum += rawNum;
+    if (reason && !rec.reasons.includes(reason)) rec.reasons.push(reason);
+    merged.set(shop, rec);
+  }
+  const out = [];
+  for (const rec of merged.values()) {
+    const delta = Math.max(-ADV_DELTA_LIMIT, Math.min(ADV_DELTA_LIMIT, rec.rawSum));
+    if (delta === 0) continue;
+    out.push({ shop: rec.shop, delta, reason: rec.reasons.join('；').slice(0, 80) || '剧情经营表现调整' });
+  }
+  return out;
+}
+
+function findShopByName(shops, rawName) {
+  const q = normalizeShopName(rawName);
+  if (!q || !Array.isArray(shops)) return null;
+  return shops.find(s => normalizeShopName(s.name) === q) || null;
 }
 
 const host = (typeof window !== 'undefined' && window.parent && window.parent !== window) ? window.parent : (typeof window !== 'undefined' ? window : globalThis);
@@ -2480,7 +2646,7 @@ function transact(change, expected, { redraw = true, txId = '' } = {}) {
             await mvu.replaceMvuData(rollbackData, target);
             return snapshot(context().chat || []).state?.主角?.金钱 === money;
           } catch (rbErr) {
-            console.error('[阿一串经济学 v1.0.1] 钱袋回滚失败：', rbErr);
+            console.error('[阿一串经济学 v1.0.2] 钱袋回滚失败：', rbErr);
             return false;
           }
         };
@@ -2534,12 +2700,12 @@ function transact(change, expected, { redraw = true, txId = '' } = {}) {
       await ctx.saveChat?.();
     } catch (err) {
       saveWarning = '自动存档失败，请手动保存聊天或稍后重试：' + (err?.message || err);
-      console.warn('[阿一串经济学 v1.0.1] ' + saveWarning);
+      console.warn('[阿一串经济学 v1.0.2] ' + saveWarning);
     }
 
     if (redraw && nextMoney !== null && typeof th?.refreshOneMessage === 'function') {
       try { await th.refreshOneMessage(id); } catch (err) {
-        console.warn('[阿一串经济学 v1.0.1] 重绘楼层状态栏失败：', err);
+        console.warn('[阿一串经济学 v1.0.2] 重绘楼层状态栏失败：', err);
       }
     }
     return { book: bookCopy, nextMoney, saveWarning };
@@ -2687,16 +2853,27 @@ function mount() {
       while (i > 0 && messages[i - 1]?.role === 'assistant') i--;
       messages.splice(i, 0, { role: 'system', content: report.presented });
     } catch (e) {
-      console.warn('[阿一串经济学 v1.0.1] 本轮沿用常识价。', e?.message || e);
+      console.warn('[阿一串经济学 v1.0.2] 本轮沿用常识价。', e?.message || e);
     }
   });
 
-  const stop = () => { turn = null; generating = false; setTimeout(refreshFabBadge, 80); };
-  on('GENERATION_ENDED', stop);
-  on('GENERATION_STOPPED', stop);
-  on('CHAT_CHANGED', () => { stop(); attachment = null; lastTrace = null; closePanel(); setTimeout(refreshFabBadge, 120); });
+  const onReplySettled = () => {
+    turn = null;
+    generating = false;
+    setTimeout(() => {
+      refreshFabBadge();
+      processLatestAdvTags();
+      renderAllAdvCapsules();
+    }, 120);
+  };
+  on('GENERATION_ENDED', onReplySettled);
+  on('MESSAGE_RECEIVED', onReplySettled);
+  on('MESSAGE_SWIPED', () => setTimeout(() => { processLatestAdvTags(); renderAllAdvCapsules(); }, 140));
+  on('GENERATION_STOPPED', () => { turn = null; generating = false; setTimeout(refreshFabBadge, 80); });
+  on('CHAT_CHANGED', () => { turn = null; generating = false; attachment = null; lastTrace = null; closePanel(); setTimeout(() => { refreshFabBadge(); renderAllAdvCapsules(); }, 180); });
 
   currentTheme = readSavedTheme();
+  advCapsuleMode = readAdvCapsuleMode();
   if (doc?.createElement) {
     doc.getElementById('ayc-economy-fab')?.remove();
     opener = doc.createElement('button');
@@ -2768,6 +2945,113 @@ function spanTextFor(p, tierStr) {
 
 const THEME_STORAGE_KEY = 'ayc_economy_theme';
 const FAB_POS_STORAGE_KEY = 'ayc_economy_fab_pos';
+const ADV_CAPSULE_STORAGE_KEY = 'ayc_economy_adv_capsule';
+let advCapsuleMode = 'show'; // 'show' | 'silent'
+
+function readAdvCapsuleMode() {
+  try {
+    const v = host.localStorage?.getItem(ADV_CAPSULE_STORAGE_KEY);
+    if (v === 'silent' || v === 'show') return v;
+  } catch {}
+  return 'show';
+}
+function saveAdvCapsuleMode(mode) {
+  advCapsuleMode = mode === 'silent' ? 'silent' : 'show';
+  try { host.localStorage?.setItem(ADV_CAPSULE_STORAGE_KEY, advCapsuleMode); } catch {}
+  renderAllAdvCapsules();
+}
+
+async function processLatestAdvTags() {
+  try {
+    const ctx = context(), chat = ctx.chat || [], id = chat.length - 1;
+    if (id < 0 || isHostGenerating(ctx)) return;
+    const msg = chat[id];
+    if (!msg || msg.is_user || msg.is_system || typeof msg.mes !== 'string') return;
+    const tags = parseAdvTags(msg.mes);
+    if (!tags.length) return;
+    const snap = snapshot(chat);
+    if (!snap.book?.shops?.length || snap.stateId !== id) return;
+    const advKey = `adv_${id}_${msg.swipe_id || 0}_${tags.map(t => t.shop + ':' + t.delta).join('|')}`;
+    if (Array.isArray(snap.book.appliedAdv) && snap.book.appliedAdv.includes(advKey)) return;
+    const expected = stamp(ctx);
+    const appliedNotes = [];
+    await transact((book, s) => {
+      book.appliedAdv = Array.isArray(book.appliedAdv) ? book.appliedAdv : [];
+      if (book.appliedAdv.includes(advKey)) return null;
+      for (const t of tags) {
+        const target = findShopByName(book.shops, t.shop);
+        if (!target) continue;
+        const prev = clampStoryAdv(target.advantagePct ?? 0);
+        const next = clampStoryAdv(prev + t.delta);
+        const realDelta = next - prev;
+        // 关键防追溯：在改变优势前，先按旧优势把已到期未领的旧月份结转锁定进 arrears！
+        if (realDelta !== 0 && s.date) settleShopAccrued(target, s.date, book.shops);
+        target.advantagePct = next;
+        target.advLogs = Array.isArray(target.advLogs) ? target.advLogs : [];
+        target.advLogs.unshift({ delta: realDelta, reqDelta: t.delta, next, reason: t.reason, msgId: id, swipe: msg.swipe_id || 0 });
+        target.advLogs = target.advLogs.slice(0, 24);
+        appliedNotes.push({ shopId: target.id, shopName: target.name, delta: realDelta, next, reason: t.reason });
+      }
+      book.appliedAdv.push(advKey);
+      book.appliedAdv = book.appliedAdv.slice(-60);
+      return null;
+    }, expected, { redraw: false });
+    if (appliedNotes.length) renderAllAdvCapsules();
+  } catch (err) {
+    console.warn('[阿一串经济学 v1.0.2] 产业优势自动落盘跳过：', err?.message || err);
+  }
+}
+
+function renderAllAdvCapsules() {
+  if (!doc?.querySelectorAll) return;
+  try {
+    const ctx = context(), chat = ctx.chat || [];
+    const snap = snapshot(chat);
+    const shops = snap.book?.shops || [];
+    const mesEls = doc.querySelectorAll('.mes[mesid]');
+    for (const mesEl of mesEls) {
+      const mid = Number(mesEl.getAttribute('mesid'));
+      const m = chat[mid];
+      mesEl.querySelectorAll('.ayc-adv-capsule-wrap').forEach(x => x.remove());
+      if (!m || m.is_user || m.is_system || typeof m.mes !== 'string') continue;
+      const textEl = mesEl.querySelector('.mes_text');
+      if (textEl) {
+        textEl.querySelectorAll('ayc_adv, 产业优势').forEach(el => { el.style.display = 'none'; });
+      }
+      if (advCapsuleMode === 'silent' || !textEl) continue;
+      const sw = m.swipe_id || 0;
+      // 优先读取该楼层 + swipe 真实入账的 advLogs 历史快照，杜绝历史楼层错显“今天最新累计值”
+      const loggedEntries = [];
+      for (const sh of shops) {
+        if (!Array.isArray(sh.advLogs)) continue;
+        for (const lg of sh.advLogs) {
+          if (lg.msgId === mid && (lg.swipe || 0) === sw) {
+            loggedEntries.push({ shop: sh, delta: lg.delta, next: lg.next, reason: lg.reason });
+          }
+        }
+      }
+      if (!loggedEntries.length) continue;
+      const wrapDiv = doc.createElement('div');
+      wrapDiv.className = 'ayc-adv-capsule-wrap';
+      for (const rec of loggedEntries) {
+        const pill = doc.createElement('button');
+        pill.type = 'button';
+        pill.className = 'ayc-adv-capsule' + (rec.delta < 0 ? ' neg' : '');
+        const sign = rec.delta > 0 ? '+' : '';
+        const nextSign = rec.next >= 0 ? '+' : '';
+        const capNote = rec.delta === 0 ? '（已达上限，未再变动）' : '';
+        pill.textContent = `✦ 产业优势 · ${rec.shop.name} ${sign}${rec.delta}% → 累计 ${nextSign}${rec.next}%${capNote}（${rec.reason}）`;
+        pill.title = '点击打开产业面板查看或微调';
+        pill.onclick = () => {
+          openPanel();
+          if (ui?._openShop) ui._openShop(rec.shop.id);
+        };
+        wrapDiv.append(pill);
+      }
+      textEl.append(wrapDiv);
+    }
+  } catch {}
+}
 
 let currentTheme = 'light'; // 'light' | 'dark'
 let fabBadge = null, fabStyleEl = null, fabDragCleanup = null;
@@ -2794,7 +3078,7 @@ function hasPendingBadge() {
     if (snap.date && Array.isArray(snap.book?.shops)) {
       for (const sh of snap.book.shops) {
         try {
-          if (bill(sh, snap.date)) return true;
+          if (bill(sh, snap.date, snap.book.shops)) return true;
         } catch {}
       }
     }
@@ -2861,7 +3145,17 @@ function ensureFabStyle() {
   fabStyleEl = doc.createElement('style');
   fabStyleEl.id = 'ayc-economy-fab-style';
   fabStyleEl.textContent = `
-#ayc-economy-fab {
+ayc_adv, 产业优势 { display: none !important; }
+    .ayc-adv-capsule-wrap { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; padding-top: 6px; border-top: 1px dashed rgba(156,114,56,0.28); }
+    .ayc-adv-capsule {
+      display: inline-flex; align-items: center; gap: 6px; padding: 4px 11px; border-radius: 999px;
+      border: 1px solid rgba(182,138,71,0.55); background: linear-gradient(135deg, rgba(244,234,213,0.92), rgba(235,221,192,0.92));
+      color: #5b3d17; font: 600 12px/1.35 system-ui, -apple-system, sans-serif; cursor: pointer;
+      box-shadow: 0 2px 6px rgba(60,38,14,0.12); transition: transform .15s ease, box-shadow .15s ease;
+    }
+    .ayc-adv-capsule:hover { transform: translateY(-1px); box-shadow: 0 4px 10px rgba(60,38,14,0.22); }
+    .ayc-adv-capsule.neg { border-color: rgba(164,61,51,0.55); background: rgba(250,235,233,0.92); color: #7e231c; }
+    #ayc-economy-fab {
   position: fixed;
   width: 50px;
   height: 50px;
@@ -3344,6 +3638,12 @@ textarea { width: 100%; min-height: 68px; resize: vertical; }
 }
 .shop-meta { font-size: 12.5px; color: var(--text-muted); font-variant-numeric: tabular-nums; }
 
+.ta-field { display: grid; gap: 5px; }
+.ta-label { font-size: 12px; color: var(--muted); font-weight: 600; }
+.scan-banner { padding: 9px 12px; border-radius: 9px; font-size: 13px; font-weight: 700; display: flex; justify-content: space-between; align-items: center; }
+.scan-banner.hit { background: rgba(45,106,66,0.14); border: 1px solid var(--ok); color: var(--ok); }
+.scan-banner.idle { background: var(--surface-alt); border: 1px solid var(--line); color: var(--muted); }
+.adv-pill { display: inline-flex; align-items: center; gap: 4px; font-size: 11px; padding: 2px 8px; border-radius: 999px; background: rgba(156,114,56,0.16); color: var(--accent-ink); font-weight: 600; }
 .hint-box {
   background: var(--bg-card-soft);
   border-left: 3px solid var(--border-strong);
@@ -3459,6 +3759,9 @@ function openPanel() {
   doc.body.append(ui);
   const surface = doc.createElement('div');
   ui.append(surface);
+  for (const evName of ['keydown', 'keyup', 'keypress']) {
+    surface.addEventListener(evName, e => { if (e.key !== 'Escape') e.stopPropagation(); });
+  }
   const root = surface.attachShadow({ mode: 'open' });
   root.innerHTML = `<style>${PANEL_CSS}</style><main><header><div class="brand"><span class="brand-seal">€</span><h2>阿一串经济学</h2><span class="ver-pill">v${VERSION}</span></div><div class="head-actions"><button id="themeBtn" type="button" class="chip"></button><button id="close" type="button">关闭</button></div></header><div class="status-strip" id="strip"></div><nav></nav><article></article><output role="status" aria-live="polite"></output></main>`;
 
@@ -3520,7 +3823,9 @@ function openPanel() {
   }
 
   function field(parent, label, values, val, kind = 'text') {
-    const l = add(parent, 'label', label), x = add(l, values ? 'select' : kind === 'textarea' ? 'textarea' : 'input');
+    const l = add(parent, kind === 'textarea' ? 'div' : 'label', kind === 'textarea' ? null : label);
+    if (kind === 'textarea') { l.className = 'ta-field'; add(l, 'span', label).className = 'ta-label'; }
+    const x = add(l, values ? 'select' : kind === 'textarea' ? 'textarea' : 'input');
     if (values) {
       for (const o of values) {
         if (o && typeof o === 'object' && Array.isArray(o.options)) {
@@ -3595,7 +3900,7 @@ function openPanel() {
       const c = wrap(cardsWrap, 'shop-card');
       cardMap.set(sh.id, c);
       let due = null, q = null;
-      try { q = shopQuote(sh); due = bill(sh, snap.date); } catch {}
+      try { q = shopQuote(sh, shops); due = bill(sh, snap.date, shops); } catch {}
       if (due) c.classList.add('has-due');
 
       const head = wrap(c, 'shop-head');
@@ -3604,7 +3909,8 @@ function openPanel() {
       else add(head, 'span', industryMeta(sh.industry).nature).className = 'shop-tag';
 
       const m1 = wrap(c, 'shop-meta');
-      m1.textContent = `${industryMeta(sh.industry).label} · 地区 ${sh.regionPct || 0}%`;
+      const _adv = clampStoryAdv(sh.advantagePct ?? 0), _syn = computeChainSynergy(sh, shops).pct;
+      m1.textContent = `${industryMeta(sh.industry).label} · 地区 ${sh.regionPct || 0}%` + ((_adv || _syn) ? ` · 优势 ${_adv >= 0 ? "+" : ""}${_adv}%` + (_syn ? `+链${_syn}%` : "") : "");
       const m2 = wrap(c, 'shop-meta');
       m2.textContent = q
         ? `月所得 ${q[businessExact].floor()} ｜ ${due ? due.desc : '下次 ' + period(sh.next) + sh.day + '日'}`
@@ -3615,7 +3921,7 @@ function openPanel() {
         const payBtn = button(payBar, `一键收款 ${due.amount}`, async () => {
           const txId = `pay:${sh.id}:${due.last}:${due.amount}`;
           const res = await transact((book, s) => {
-            const target = book.shops.find(x => x.id === sh.id), v = bill(target, s.date);
+            const target = book.shops.find(x => x.id === sh.id), v = bill(target, s.date, book.shops);
             check(v && v.last === due.last && v.amount === due.amount, '账期或金额已变化，请重新核对。');
             target.next = Math.max(target.next, v.last + 1);
             delete target.arrears;
@@ -3641,7 +3947,7 @@ function openPanel() {
       const shop = shops.find(x => x.id === selectedId) || null;
       const headLine = wrap(editorCard, 'bar');
       add(headLine, 'strong', shop ? `编辑产业：${shop.name}` : '新建 / 筹建产业测算');
-      const before = shop ? (() => { try { return shopQuote(shop); } catch { return null; } })() : null;
+      const before = shop ? (() => { try { return shopQuote(shop, shops); } catch { return null; } })() : null;
 
       const title = field(editorCard, '产业名', null, shop?.name || '黑铁佣兵团');
       const opts = wrap(editorCard, 'line');
@@ -3653,12 +3959,15 @@ function openPanel() {
       const day = field(opts, '每月收账日', null, shop?.day ?? 1, 'number');
       const region = field(opts, '经营地物价 %', null, shop?.regionPct ?? localMarket(snap.location).pct, 'number');
       const firstCycle = !shop ? field(opts, '首期收账起算', ['次月起算（新店默认）', '本月起算（已有老店）'], '次月起算（新店默认）') : null;
+      const advInput = field(opts, '剧情经营优势 %（-50～200）', null, clampStoryAdv(shop?.advantagePct ?? 0), 'number');
       const manages = checkBox(editorCard, '老板亲自管理', shop?.manages ?? false);
 
       const metaHint = wrap(editorCard, 'hint-box');
       const updateMetaHint = () => {
         const m = industryMeta(industryType.value);
-        metaHint.textContent = `${m.nature} · ${m.desc}`;
+        const syn = computeChainSynergy({ id: shop?.id, name: title.value.trim(), industry: industryType.value }, shops);
+        const synTxt = syn.pct > 0 ? ` ｜ ✦ 产业链自动协同 +${syn.pct}%（${syn.links.map(l => l.label + '←' + l.partner).join('、')}）` : '';
+        metaHint.textContent = `${m.nature} · ${m.desc}${synTxt}`;
       };
       updateMetaHint();
 
@@ -3688,7 +3997,7 @@ function openPanel() {
       const act = wrap(editorCard, 'bar');
 
       function collect() {
-        return { name: title.value.trim(), industry: industryType.value, day: +day.value, regionPct: region.value, manages: manages.checked, staff: rows.map(f => f()) };
+        return { id: shop?.id, name: title.value.trim(), industry: industryType.value, day: +day.value, regionPct: region.value, manages: manages.checked, advantagePct: clampStoryAdv(advInput.value), staff: rows.map(f => f()) };
       }
 
       function refresh() {
@@ -3696,14 +4005,14 @@ function openPanel() {
         kpiWrap.replaceChildren();
         errNote.textContent = '';
         try {
-          const r = shopQuote(collect());
+          const r = shopQuote(collect(), shops);
           const cells = [
             ['全资老板月所得', r.全资老板月所得, true],
-            ['整体参考估值', r.产业估值, true],
+            ['自管 / 托管年化', `${r.全资自管年化} / ${r.托管产权年化}`, true],
+            ['整体参考估值', r.产业估值, false],
+            ['产业优势（剧情+链）', `${r.产业优势总计}（${r.剧情优势百分数}% + ${r.产业链协同百分数}%）`, false],
             ['固定投资（设备/驻地）', r.固定投资, false],
-            ['月可分经营净收益', r.可分经营净额, false],
-            ['月生产工资池', r.月生产工资池, false],
-            ['月折旧 / 寿命', `${r.月折旧} / ${r.设备寿命月}月`, false]
+            ['月生产工资 / 折旧', `${r.月生产工资池} / ${r.月折旧}`, false]
           ];
           for (const [k, v, hi] of cells) {
             const cell = wrap(kpiWrap, 'kpi-cell' + (hi ? ' highlight' : ''));
@@ -3727,7 +4036,7 @@ function openPanel() {
       }
 
       button(act, shop ? '拟定改造行动' : '拟定筹建行动', () => {
-        const d = collect(), r = shopQuote(d), meta = industryMeta(d.industry);
+        const d = collect(), r = shopQuote(d, shops), meta = industryMeta(d.industry);
         const change = shop && before
           ? '我打算改造「' + shop.name + '」，现有编制 ' + before.编制前提 + '，固定投资差额 ' + num(r.固定投资).sub(before.固定投资).show(2) + '，估值从 ' + before.产业估值 + ' 调整至 ' + r.产业估值
           : '我打算筹建「' + d.name + '」（' + meta.label + '），设备与驻地预算 ' + r.固定投资 + '，建成后参考估值 ' + r.产业估值;
@@ -3735,23 +4044,24 @@ function openPanel() {
       });
 
       button(act, shop ? '拟定出售行动' : '拟定收购行动', () => {
-        const d = shop || collect(), r = (shop && before) ? before : shopQuote(d), meta = industryMeta(d.industry);
+        const d = shop || collect(), r = (shop && before) ? before : shopQuote(d, shops), meta = industryMeta(d.industry);
         draft('我打算' + (shop ? '出售' : '收购') + '「' + d.name + '」（' + meta.label + '）整体产业，编制 ' + r.编制前提 + '，固定投资 ' + r.固定投资 + '，整体参考估值 ' + r.产业估值 + '。先谈成交条件和实际转让价。');
       });
 
       button(act, shop ? '保存编制' : '登记已有产业', async () => {
-        const d = collect(); shopQuote(d);
+        const d = collect(); shopQuote(d, shops);
         const startThisMonth = firstCycle && firstCycle.value.startsWith('本月');
         let createdId = shop?.id || '';
         const res = await transact((book, s) => {
           check(s.date, '无法读取游戏日历，请等待角色卡写入日期。');
           if (shop) {
             const target = book.shops.find(x => x.id === shop.id); check(target, '产业不存在。');
-            remodel(target, d, s.date);
+            remodel(target, d, s.date, book.shops);
           } else {
             const nextMonth = startThisMonth ? s.date.month : s.date.month + 1;
             const uid = host.crypto?.randomUUID ? host.crypto.randomUUID() : 'shop_' + Date.now() + '_' + Math.random().toString(36).slice(2, 8);
             createdId = uid;
+            settleAllShopsAccrued(book.shops, s.date);
             book.shops.push({ ...d, id: uid, next: nextMonth });
           }
           return null;
@@ -3763,7 +4073,7 @@ function openPanel() {
 
       if (shop) {
         let confirmDelete = false;
-        const due = (() => { try { return bill(shop, snap.date); } catch { return null; } })();
+        const due = (() => { try { return bill(shop, snap.date, shops); } catch { return null; } })();
         const remove = button(act, '删除登记', async () => {
           if (!confirmDelete) {
             confirmDelete = true;
@@ -3772,8 +4082,9 @@ function openPanel() {
             info('仅移除登记，钱袋照旧。' + (due ? '尚未领取 ' + due.amount + '，删除将放弃该笔待收款。' : ''));
             return;
           }
-          const res = await transact(book => {
+          const res = await transact((book, s) => {
             const i = book.shops.findIndex(x => x.id === shop.id); check(i >= 0, '产业不存在。');
+            settleAllShopsAccrued(book.shops, s.date);
             book.shops.splice(i, 1); return null;
           }, expected, { redraw: false });
           updateStatusStrip();
@@ -3781,6 +4092,15 @@ function openPanel() {
           info(res.saveWarning ? ('已移除登记，但' + res.saveWarning) : '已移除产业登记并存档。');
         });
         remove.className = 'danger';
+      }
+      if (shop && Array.isArray(shop.advLogs) && shop.advLogs.length) {
+        const logDet = add(editorCard, 'details');
+        add(logDet, 'summary', `近期产业优势变动记录（${shop.advLogs.length} 条）`);
+        const ul = add(logDet, 'div');
+        ul.style.cssText = 'display:grid;gap:4px;margin-top:6px;font-size:12px;color:var(--muted)';
+        for (const lg of shop.advLogs.slice(0, 8)) {
+          add(ul, 'div', `· ${lg.delta >= 0 ? '+' : ''}${lg.delta}% → 累计 ${lg.next >= 0 ? '+' : ''}${lg.next}%｜${lg.reason}`);
+        }
       }
       refresh();
     }
@@ -4259,7 +4579,16 @@ function openPanel() {
       const bMenu = button(g2, '魔法棒菜单', () => { placeEntry('menu', true); syncPrefStates(); info('已收进魔法棒扩展菜单。'); });
       if (!doc.querySelector('#extensionsMenu')) bMenu.disabled = true;
 
-      // 3. 重置悬浮球位置
+      // 2.5 产业优势楼层提示条
+      const rAdv = wrap(card, 'setting-row');
+      const lAdv = add(rAdv, 'div');
+      add(lAdv, 'span', '产业优势楼层提示').className = 'setting-title';
+      add(lAdv, 'span', '模型在幕后调整产业优势后，在楼层底部显示精致暗金微胶囊，或完全静默仅记入账本。').className = 'setting-desc';
+      const advSeg = wrap(rAdv, 'seg');
+      const bAdvShow = button(advSeg, '暗金微胶囊', () => { saveAdvCapsuleMode('show'); syncPrefStates(); info('已开启楼层底部微胶囊提示。'); });
+      const bAdvSilent = button(advSeg, '纯静默记录', () => { saveAdvCapsuleMode('silent'); syncPrefStates(); info('已切换为纯静默记录，正文楼层不显示提示条。'); });
+
+            // 3. 重置悬浮球位置
       const r3 = wrap(card, 'setting-row');
       const l3 = add(r3, 'div');
       add(l3, 'span', '悬浮窗位置').className = 'setting-title';
@@ -4275,6 +4604,8 @@ function openPanel() {
         bDark.setAttribute('aria-selected', String(currentTheme === 'dark'));
         bFloat.setAttribute('aria-selected', String(entryMode === 'float'));
         bMenu.setAttribute('aria-selected', String(entryMode === 'menu'));
+        bAdvShow.setAttribute('aria-selected', String(advCapsuleMode === 'show'));
+        bAdvSilent.setAttribute('aria-selected', String(advCapsuleMode === 'silent'));
       }
       onThemeSynced = syncPrefStates;
       syncPrefStates();
@@ -4283,54 +4614,114 @@ function openPanel() {
     function renderScanTest(container) {
       container.replaceChildren();
       const card = wrap(container, 'card');
-      const body = field(card, '上一段角色正文', null, '', 'textarea'), previous = field(card, '更早一轮玩家文字（选填）', null, '');
-      const user = field(card, '本轮玩家文字', null, '', 'textarea');
+      const banner = wrap(card, 'scan-banner idle');
+      const bannerTitle = add(banner, 'span', '⚪ 尚未执行扫描（可输入任意测试句，按 Ctrl+Enter 或点「扫描预览」）');
+      const bannerScore = add(banner, 'small', '');
+
+      const user = field(card, '本轮玩家文字（必填，可粘贴任意台词测试）', null, '', 'textarea');
+      const body = field(card, '上一段角色正文（选填，用于商铺语境与代词回指）', null, '', 'textarea');
       const topBar = wrap(card, 'line');
-      const loc = field(topBar, '当前地点', null, '');
+      const loc = field(topBar, '当前地点（选填）', null, '');
       const pctOverride = field(topBar, '测试物价涨跌 %（留空自动）', null, '', 'number');
+      const previous = field(card, '更早一轮玩家文字（选填）', null, '');
       const controls = wrap(card, 'bar');
-      let currentSnapshot = { book: { shops: [] }, date: null }, raw = '', loaded = null;
+      let currentSnapshot = { book: { shops: [] }, date: null }, raw = '', loadedInput = null;
       const debug = readonly(card, '尚未扫描'), show = readonly(card, '这里显示实际呈递文本。');
 
-      const readChat = () => {
-        const ctx = context(), input = inputs(ctx.chat || [], true);
-        body.value = input.body; user.value = input.user; previous.value = input.previous; loc.value = input.location;
-        currentSnapshot = input.snap; loaded = { stamp: stamp(ctx), input };
-        info('已读取当前对话与草稿。');
-      };
       const display = r => {
-        raw = r.presented;
+        raw = r.presented || '';
+        const triggered = Boolean(r.hits && r.hits.length);
+        banner.className = 'scan-banner ' + (triggered ? 'hit' : 'idle');
+        bannerTitle.textContent = triggered
+          ? `✅ 已触发计价参考（命中 ${r.hits.length} 项：${r.hits.map(h => h.category).join('、')}）`
+          : `⚪ 本轮静默（${r.reason || '不注入价格表'}）`;
+        bannerScore.textContent = `意图分：${r.intentScore ?? 0}/80`;
         debug.textContent = [
           r.reason,
-          ...(r.intentDetail ? ['意图评分：' + r.intentDetail] : []),
-          ...(r.trigger ? ['主触发词「' + r.trigger + '」'] : []),
-          r.market.label,
-          ...r.hits.map(h => h.source + '「' + h.word + '」 → ' + h.category + (h.resale ? ' [回收]' : '')),
-          ...(r.omitted.length ? ['超过三类上限：' + r.omitted.join('、')] : [])
+          ...(r.intentDetail ? ['意图解析：' + r.intentDetail] : []),
+          ...(r.trigger ? ['主触发词：「' + r.trigger + '」'] : []),
+          '物价口径：' + (r.market?.label || '平价区 0%'),
+          ...(r.hits || []).map(h => h.source + '「' + h.word + '」 → ' + h.category + (h.resale ? ' [回收]' : '')),
+          ...(r.omitted?.length ? ['超过三类上限：' + r.omitted.join('、')] : [])
         ].join('\n');
         show.textContent = raw || '（本轮不注入价格表）';
       };
 
-      button(controls, '读取当前聊天', readChat);
-      button(controls, '扫描预览', () => {
+      const runPreview = () => {
         const ctx = context();
-        if (loaded) check(loaded.stamp === stamp(ctx), '当前楼层已变化，请重新读取。');
         const hasOv = pctOverride.value.trim() !== '';
         const ovPct = hasOv ? Number(pctOverride.value) : 0;
         const draft = {
           body: body.value, previous: previous.value, user: user.value, location: loc.value, snap: currentSnapshot,
           ...(hasOv && Number.isFinite(ovPct) ? { overrideMarket: { pct: ovPct, label: `手动物价 ${ovPct > 0 ? '+' : ''}${ovPct}%` } } : {})
         };
-        const attached = loaded ? boundAttachment(ctx, loaded.input, true) : '';
-        display(compose(draft, attached));
-      }, true);
+        let attached = '';
+        try { if (loadedInput) attached = boundAttachment(ctx, loadedInput, true); } catch {}
+        const sysMsgs = (ctx.chat || []).filter(m => m && m.is_system && typeof m.mes === 'string').map(m => ({ role: 'system', content: m.mes }));
+        const res = compose(draft, attached, sysMsgs);
+        display(res);
+        info('扫描预览已完成。');
+      };
+
+      const readDraftAndLatest = () => {
+        const ctx = context(), chat = ctx.chat || [];
+        const visible = chat.filter(m => m && !m.is_system && typeof m.mes === 'string');
+        const snap = snapshot(chat);
+        const draftTxt = getDraft();
+        body.value = visible.findLast(m => !m.is_user)?.mes || '';
+        user.value = draftTxt;
+        previous.value = visible.findLast(m => m.is_user)?.mes || '';
+        loc.value = snap.location || '';
+        currentSnapshot = snap;
+        loadedInput = inputs(chat, true);
+        if (draftTxt.trim()) runPreview();
+        else info('已读取最新角色回复与输入框草稿（输入框当前为空，可直接填入测试句或点「回填上一轮对话」）。');
+      };
+
+      const readLastTurn = () => {
+        const ctx = context(), chat = ctx.chat || [];
+        const visible = chat.filter(m => m && !m.is_system && typeof m.mes === 'string');
+        const lastUIdx = visible.findLastIndex(m => m.is_user);
+        const snap = snapshot(chat);
+        if (lastUIdx < 0) { info('当前聊天中尚未找到已发送的玩家消息。'); return; }
+        user.value = visible[lastUIdx].mes;
+        const beforeU = visible.slice(0, lastUIdx);
+        body.value = beforeU.findLast(m => !m.is_user)?.mes || '';
+        previous.value = beforeU.findLast(m => m.is_user)?.mes || '';
+        loc.value = snap.location || '';
+        currentSnapshot = snap;
+        loadedInput = null;
+        runPreview();
+      };
+
+      const clearAll = () => {
+        user.value = ''; body.value = ''; previous.value = ''; loc.value = ''; pctOverride.value = '';
+        loadedInput = null; raw = '';
+        banner.className = 'scan-banner idle';
+        bannerTitle.textContent = '⚪ 已清空测试框，可直接粘贴台词测试';
+        bannerScore.textContent = '';
+        debug.textContent = '尚未扫描';
+        show.textContent = '这里显示实际呈递文本。';
+        user.focus();
+        info('测试框已清空。');
+      };
+
+      user.addEventListener('keydown', e => {
+        if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') { e.preventDefault(); runPreview(); }
+      });
+
+      button(controls, '扫描预览', runPreview, true);
+      button(controls, '读取当前输入与上文', readDraftAndLatest);
+      button(controls, '回填上一轮对话', readLastTurn);
+      button(controls, '清空测试框', clearAll);
       button(controls, '上次正式呈递', () => { check(lastTrace, '尚无正式呈递记录。'); display(lastTrace); });
       button(controls, '复制呈递', async () => {
         check(raw, '没有可复制的呈递。');
         try { await host.navigator.clipboard.writeText(raw); info('已复制。'); }
         catch { show.focus(); info('可在下方直接选取复制。'); }
       });
-      readChat();
+
+      readDraftAndLatest();
     }
 
     renderSub();
@@ -4345,7 +4736,7 @@ function openPanel() {
       let hasDue = false;
       try {
         const snap = snapshot(context().chat || []);
-        hasDue = Boolean(snap.date && (snap.book?.shops || []).some(sh => { try { return Boolean(bill(sh, snap.date)); } catch { return false; } }));
+        hasDue = Boolean(snap.date && (snap.book?.shops || []).some(sh => { try { return Boolean(bill(sh, snap.date, snap.book.shops)); } catch { return false; } }));
       } catch {}
       indBtn.innerHTML = '产业' + (hasDue ? '<span class="nav-dot" title="有到期可收账款"></span>' : '');
     }
@@ -4375,6 +4766,7 @@ function openPanel() {
   root.querySelector('#close').onclick = closePanel;
   ui.addEventListener('cancel', e => { e.preventDefault(); closePanel(); });
   ui.addEventListener('click', e => { if (e.target === ui) closePanel(); });
+  ui._openShop = shopId => switchPage('产业', shopId);
   switchPage('产业');
   ui.showModal();
 }
@@ -4396,6 +4788,10 @@ host.destinyEconomy = {
   setTheme: saveTheme,
   getTheme: () => currentTheme,
   resetFabPos,
-  refreshBadge: refreshFabBadge
+  refreshBadge: refreshFabBadge,
+  parseAdvTags,
+  computeChainSynergy,
+  processLatestAdvTags,
+  renderAllAdvCapsules
 };
 })();
