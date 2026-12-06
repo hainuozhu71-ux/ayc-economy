@@ -1,10 +1,10 @@
-// 《命定之诗》阿一串经济学 v1.0.2 测试版
+// 《命定之诗》阿一串经济学 v1.0.3 正式版
 // 本地同步计价、名下产业账本与快捷精算台（单文件自包含，兼容本地导入与云端加载）。
 
 (() => {
 'use strict';
 
-const VERSION = '1.0.2';
+const VERSION = '1.0.3';
 const LEDGER = 'ayc_economy_v2';
 const ENTRY_STORAGE_KEY = 'ayc_economy_entry';
 const HOOK_KEY = Symbol.for('ayc.economy.v2');
@@ -2493,7 +2493,7 @@ function billText(snap, user) {
       if (notifyDue) lines.push(safeLabel(shop.name) + ' ' + due.desc + '，待收 ' + due.amount);
       else if (explicit && q) lines.push(safeLabel(shop.name) + ' 月所得 ' + q[businessExact].floor() + '；' + (snap.date ? '下次 ' + period(shop.next) + shop.day + '日' : '游戏日期未识别'));
     } catch (err) {
-      console.warn('[阿一串经济学 v1.0.2] 跳过异常产业条目：', shop?.name, err?.message || err);
+      console.warn('[阿一串经济学 v1.0.3] 跳过异常产业条目：', shop?.name, err?.message || err);
     }
   }
   if (briefItems.length) {
@@ -2646,7 +2646,7 @@ function transact(change, expected, { redraw = true, txId = '' } = {}) {
             await mvu.replaceMvuData(rollbackData, target);
             return snapshot(context().chat || []).state?.主角?.金钱 === money;
           } catch (rbErr) {
-            console.error('[阿一串经济学 v1.0.2] 钱袋回滚失败：', rbErr);
+            console.error('[阿一串经济学 v1.0.3] 钱袋回滚失败：', rbErr);
             return false;
           }
         };
@@ -2700,12 +2700,12 @@ function transact(change, expected, { redraw = true, txId = '' } = {}) {
       await ctx.saveChat?.();
     } catch (err) {
       saveWarning = '自动存档失败，请手动保存聊天或稍后重试：' + (err?.message || err);
-      console.warn('[阿一串经济学 v1.0.2] ' + saveWarning);
+      console.warn('[阿一串经济学 v1.0.3] ' + saveWarning);
     }
 
     if (redraw && nextMoney !== null && typeof th?.refreshOneMessage === 'function') {
       try { await th.refreshOneMessage(id); } catch (err) {
-        console.warn('[阿一串经济学 v1.0.2] 重绘楼层状态栏失败：', err);
+        console.warn('[阿一串经济学 v1.0.3] 重绘楼层状态栏失败：', err);
       }
     }
     return { book: bookCopy, nextMoney, saveWarning };
@@ -2853,7 +2853,7 @@ function mount() {
       while (i > 0 && messages[i - 1]?.role === 'assistant') i--;
       messages.splice(i, 0, { role: 'system', content: report.presented });
     } catch (e) {
-      console.warn('[阿一串经济学 v1.0.2] 本轮沿用常识价。', e?.message || e);
+      console.warn('[阿一串经济学 v1.0.3] 本轮沿用常识价。', e?.message || e);
     }
   });
 
@@ -2998,7 +2998,7 @@ async function processLatestAdvTags() {
     }, expected, { redraw: false });
     if (appliedNotes.length) renderAllAdvCapsules();
   } catch (err) {
-    console.warn('[阿一串经济学 v1.0.2] 产业优势自动落盘跳过：', err?.message || err);
+    console.warn('[阿一串经济学 v1.0.3] 产业优势自动落盘跳过：', err?.message || err);
   }
 }
 
