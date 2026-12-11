@@ -1,10 +1,10 @@
-// 《命定之诗》阿一串经济学 v1.0.3 正式版
+// 《命定之诗》阿一串经济学 v1.0.4 正式版
 // 本地同步计价、名下产业账本与快捷精算台（单文件自包含，兼容本地导入与云端加载）。
 
 (() => {
 'use strict';
 
-const VERSION = '1.0.3';
+const VERSION = '1.0.4';
 const LEDGER = 'ayc_economy_v2';
 const ENTRY_STORAGE_KEY = 'ayc_economy_entry';
 const HOOK_KEY = Symbol.for('ayc.economy.v2');
@@ -2493,7 +2493,7 @@ function billText(snap, user) {
       if (notifyDue) lines.push(safeLabel(shop.name) + ' ' + due.desc + '，待收 ' + due.amount);
       else if (explicit && q) lines.push(safeLabel(shop.name) + ' 月所得 ' + q[businessExact].floor() + '；' + (snap.date ? '下次 ' + period(shop.next) + shop.day + '日' : '游戏日期未识别'));
     } catch (err) {
-      console.warn('[阿一串经济学 v1.0.3] 跳过异常产业条目：', shop?.name, err?.message || err);
+      console.warn('[阿一串经济学 v1.0.4] 跳过异常产业条目：', shop?.name, err?.message || err);
     }
   }
   if (briefItems.length) {
@@ -2590,7 +2590,7 @@ function stamp(ctx) {
 }
 
 // 原子化串行事务落盘：钱袋与账本合并单次提交，失败自动补偿回滚 + 流水号幂等锁，彻底杜绝重复入账
-function transact(change, expected, { redraw = true, txId = '' } = {}) {
+function transact(change, expected, { redraw = true, txId = '', ledgerOnly = false } = {}) {
   const task = async () => {
     const ctx = context(), chat = ctx.chat || [], id = chat.length - 1, s = snapshot(chat);
     check(!isHostGenerating(ctx), '请在本轮生成完成后操作。');
@@ -2646,7 +2646,7 @@ function transact(change, expected, { redraw = true, txId = '' } = {}) {
             await mvu.replaceMvuData(rollbackData, target);
             return snapshot(context().chat || []).state?.主角?.金钱 === money;
           } catch (rbErr) {
-            console.error('[阿一串经济学 v1.0.3] 钱袋回滚失败：', rbErr);
+            console.error('[阿一串经济学 v1.0.4] 钱袋回滚失败：', rbErr);
             return false;
           }
         };
@@ -2688,7 +2688,7 @@ function transact(change, expected, { redraw = true, txId = '' } = {}) {
           v[LEDGER] = bookCopy;
           return v;
         }, target);
-      } else if (hasMvuReplace) {
+      } else if (hasMvuReplace && !ledgerOnly) {
         const mvuData = JSON.parse(JSON.stringify(mvu.getMvuData(target) ?? {}));
         mvuData[LEDGER] = bookCopy;
         await mvu.replaceMvuData(mvuData, target);
@@ -2700,12 +2700,12 @@ function transact(change, expected, { redraw = true, txId = '' } = {}) {
       await ctx.saveChat?.();
     } catch (err) {
       saveWarning = '自动存档失败，请手动保存聊天或稍后重试：' + (err?.message || err);
-      console.warn('[阿一串经济学 v1.0.3] ' + saveWarning);
+      console.warn('[阿一串经济学 v1.0.4] ' + saveWarning);
     }
 
     if (redraw && nextMoney !== null && typeof th?.refreshOneMessage === 'function') {
       try { await th.refreshOneMessage(id); } catch (err) {
-        console.warn('[阿一串经济学 v1.0.3] 重绘楼层状态栏失败：', err);
+        console.warn('[阿一串经济学 v1.0.4] 重绘楼层状态栏失败：', err);
       }
     }
     return { book: bookCopy, nextMoney, saveWarning };
@@ -2823,6 +2823,29 @@ function attachQuote(text) {
   attachment = { scope: scope(ctx), base: chat.length, anchor, anchorText: anchor?.mes, swipe: anchor?.swipe_id ?? 0, text };
 }
 
+// 定位本轮真实玩家消息的正上方（Depth 1），彻底避开末尾破甲词 / PHI / 伪对话与 Assistant Prefill
+function findPromptInsertIndex(messages, userText) {
+  if (!Array.isArray(messages) || !messages.length) return 0;
+  const norm = s => String(s || '').replace(/\s+/g, '').trim();
+  const target = norm(userText);
+  if (target) {
+    const probe = target.length > 24 ? target.slice(-24) : target;
+    for (let k = messages.length - 1; k >= 0; k--) {
+      if (messages[k]?.role !== 'user') continue;
+      const mt = norm(msgText(messages[k]));
+      if (mt === target || (probe.length >= 6 && mt.includes(probe)) || (mt.length >= 6 && target.includes(mt))) {
+        return k;
+      }
+    }
+  }
+  for (let k = messages.length - 1; k >= 0; k--) {
+    if (messages[k]?.role === 'user') return k;
+  }
+  let i = messages.length;
+  while (i > 0 && messages[i - 1]?.role === 'assistant') i--;
+  return i;
+}
+
 function mount() {
   for (const k of LEGACY_KEYS) {
     if (typeof host[k] === 'function') {
@@ -2849,28 +2872,24 @@ function mount() {
       const report = compose(input, boundAttachment(curCtx, input), messages);
       lastTrace = report;
       if (!report.presented || messages.some(m => msgText(m) === report.presented)) return;
-      let i = messages.length;
-      while (i > 0 && messages[i - 1]?.role === 'assistant') i--;
-      messages.splice(i, 0, { role: 'system', content: report.presented });
+      const insertAt = findPromptInsertIndex(messages, input.user);
+      messages.splice(insertAt, 0, { role: 'system', content: report.presented });
     } catch (e) {
-      console.warn('[阿一串经济学 v1.0.3] 本轮沿用常识价。', e?.message || e);
+      console.warn('[阿一串经济学 v1.0.4] 本轮沿用常识价。', e?.message || e);
     }
   });
 
   const onReplySettled = () => {
     turn = null;
     generating = false;
-    setTimeout(() => {
-      refreshFabBadge();
-      processLatestAdvTags();
-      renderAllAdvCapsules();
-    }, 120);
+    setTimeout(refreshFabBadge, 260);
+    scheduleAdvProcess(1200, 0);
   };
   on('GENERATION_ENDED', onReplySettled);
   on('MESSAGE_RECEIVED', onReplySettled);
-  on('MESSAGE_SWIPED', () => setTimeout(() => { processLatestAdvTags(); renderAllAdvCapsules(); }, 140));
-  on('GENERATION_STOPPED', () => { turn = null; generating = false; setTimeout(refreshFabBadge, 80); });
-  on('CHAT_CHANGED', () => { turn = null; generating = false; attachment = null; lastTrace = null; closePanel(); setTimeout(() => { refreshFabBadge(); renderAllAdvCapsules(); }, 180); });
+  on('MESSAGE_SWIPED', () => scheduleAdvProcess(1200, 0));
+  on('GENERATION_STOPPED', () => { turn = null; generating = false; cancelAdvProcess(); setTimeout(refreshFabBadge, 120); });
+  on('CHAT_CHANGED', () => { turn = null; generating = false; attachment = null; lastTrace = null; cancelAdvProcess(); closePanel(); clearAdvToasts(); setTimeout(() => { refreshFabBadge(); cleanLegacyCapsules(); }, 220); });
 
   currentTheme = readSavedTheme();
   advCapsuleMode = readAdvCapsuleMode();
@@ -2897,6 +2916,9 @@ function mount() {
   const detach = () => {
     stopMenuWatch();
     stopFabDrag();
+    cancelAdvProcess();
+    clearAdvToasts();
+    doc?.getElementById('ayc-adv-toast-host')?.remove?.();
     for (const [e, fn] of bindings) (es.removeListener || es.off).call(es, e, fn);
     closePanel();
     opener?.remove?.();
@@ -2955,14 +2977,111 @@ function readAdvCapsuleMode() {
   } catch {}
   return 'show';
 }
+let advProcessTimer = null;
+
+function cancelAdvProcess() {
+  if (advProcessTimer) { clearTimeout(advProcessTimer); advProcessTimer = null; }
+}
+
+function scheduleAdvProcess(delayMs = 1200, attempt = 0) {
+  cancelAdvProcess();
+  advProcessTimer = setTimeout(() => {
+    advProcessTimer = null;
+    processLatestAdvTags(attempt);
+  }, delayMs);
+}
+
 function saveAdvCapsuleMode(mode) {
   advCapsuleMode = mode === 'silent' ? 'silent' : 'show';
   try { host.localStorage?.setItem(ADV_CAPSULE_STORAGE_KEY, advCapsuleMode); } catch {}
-  renderAllAdvCapsules();
+  if (advCapsuleMode === 'silent') clearAdvToasts();
+  cleanLegacyCapsules();
 }
 
-async function processLatestAdvTags() {
+// 彻底撤出 .mes_text：仅清理旧版本遗留胶囊，绝不往任何聊天消息 DOM 内插节点，100% 保护原卡状态栏与正则美化
+function cleanLegacyCapsules() {
+  if (!doc?.querySelectorAll) return;
   try {
+    doc.querySelectorAll('.ayc-adv-capsule-wrap').forEach(x => x.remove());
+  } catch {}
+}
+
+function clearAdvToasts() {
+  try {
+    const box = doc?.getElementById('ayc-adv-toast-host');
+    if (box) box.replaceChildren();
+  } catch {}
+}
+
+function ensureToastHost() {
+  if (!doc?.body) return null;
+  let box = doc.getElementById('ayc-adv-toast-host');
+  if (!box) {
+    box = doc.createElement('div');
+    box.id = 'ayc-adv-toast-host';
+    doc.body.append(box);
+  }
+  box.setAttribute('data-theme', currentTheme);
+  return box;
+}
+
+function showAdvToast(notes) {
+  if (advCapsuleMode === 'silent' || !Array.isArray(notes) || !notes.length) return;
+  const box = ensureToastHost();
+  if (!box) return;
+  for (const rec of notes) {
+    const card = doc.createElement('div');
+    card.className = 'ayc-toast-card' + (rec.delta < 0 ? ' neg' : '');
+    const head = doc.createElement('div');
+    head.className = 'ayc-toast-head';
+    const title = doc.createElement('span');
+    title.className = 'ayc-toast-title';
+    title.textContent = '✦ 产业优势更新';
+    const badge = doc.createElement('span');
+    badge.className = 'ayc-toast-badge' + (rec.delta < 0 ? ' neg' : '');
+    const sign = rec.delta > 0 ? '+' : '';
+    const nextSign = rec.next >= 0 ? '+' : '';
+    badge.textContent = rec.delta === 0
+      ? `已达上限（累计 ${nextSign}${rec.next}%）`
+      : `${sign}${rec.delta}% → 累计 ${nextSign}${rec.next}%`;
+    const closeBtn = doc.createElement('button');
+    closeBtn.type = 'button';
+    closeBtn.className = 'ayc-toast-close';
+    closeBtn.textContent = '×';
+    closeBtn.title = '关闭提示';
+    head.append(title, badge, closeBtn);
+
+    const bodyLine = doc.createElement('div');
+    bodyLine.className = 'ayc-toast-body';
+    bodyLine.textContent = `${rec.shopName} · ${rec.reason}`;
+
+    card.append(head, bodyLine);
+    let hideTimer = null;
+    const dismiss = () => {
+      if (hideTimer) { clearTimeout(hideTimer); hideTimer = null; }
+      card.classList.add('leaving');
+      setTimeout(() => card.remove(), 240);
+    };
+    const armTimer = () => {
+      if (hideTimer) clearTimeout(hideTimer);
+      hideTimer = setTimeout(dismiss, 5500);
+    };
+    closeBtn.onclick = e => { e.stopPropagation(); dismiss(); };
+    card.onclick = () => {
+      dismiss();
+      openPanel();
+      if (ui?._openShop && rec.shopId) ui._openShop(rec.shopId);
+    };
+    card.addEventListener('mouseenter', () => { if (hideTimer) { clearTimeout(hideTimer); hideTimer = null; } });
+    card.addEventListener('mouseleave', armTimer);
+    box.append(card);
+    armTimer();
+  }
+}
+
+async function processLatestAdvTags(attempt = 0) {
+  try {
+    cleanLegacyCapsules();
     const ctx = context(), chat = ctx.chat || [], id = chat.length - 1;
     if (id < 0 || isHostGenerating(ctx)) return;
     const msg = chat[id];
@@ -2970,7 +3089,12 @@ async function processLatestAdvTags() {
     const tags = parseAdvTags(msg.mes);
     if (!tags.length) return;
     const snap = snapshot(chat);
-    if (!snap.book?.shops?.length || snap.stateId !== id) return;
+    if (!snap.book?.shops?.length) return;
+    // 若 MVU 尚未完成本楼层变量计算（stateId !== id），绝不抢跑写入，退避等待 MVU 稳定后再重试（最多 3 次）
+    if (snap.stateId !== id) {
+      if (attempt < 3) scheduleAdvProcess(1000, attempt + 1);
+      return;
+    }
     const advKey = `adv_${id}_${msg.swipe_id || 0}_${tags.map(t => t.shop + ':' + t.delta).join('|')}`;
     if (Array.isArray(snap.book.appliedAdv) && snap.book.appliedAdv.includes(advKey)) return;
     const expected = stamp(ctx);
@@ -2995,63 +3119,15 @@ async function processLatestAdvTags() {
       book.appliedAdv.push(advKey);
       book.appliedAdv = book.appliedAdv.slice(-60);
       return null;
-    }, expected, { redraw: false });
-    if (appliedNotes.length) renderAllAdvCapsules();
+    }, expected, { redraw: false, ledgerOnly: true });
+    if (appliedNotes.length) showAdvToast(appliedNotes);
   } catch (err) {
-    console.warn('[阿一串经济学 v1.0.3] 产业优势自动落盘跳过：', err?.message || err);
+    console.warn('[阿一串经济学 v1.0.4] 产业优势自动落盘跳过：', err?.message || err);
   }
 }
 
-function renderAllAdvCapsules() {
-  if (!doc?.querySelectorAll) return;
-  try {
-    const ctx = context(), chat = ctx.chat || [];
-    const snap = snapshot(chat);
-    const shops = snap.book?.shops || [];
-    const mesEls = doc.querySelectorAll('.mes[mesid]');
-    for (const mesEl of mesEls) {
-      const mid = Number(mesEl.getAttribute('mesid'));
-      const m = chat[mid];
-      mesEl.querySelectorAll('.ayc-adv-capsule-wrap').forEach(x => x.remove());
-      if (!m || m.is_user || m.is_system || typeof m.mes !== 'string') continue;
-      const textEl = mesEl.querySelector('.mes_text');
-      if (textEl) {
-        textEl.querySelectorAll('ayc_adv, 产业优势').forEach(el => { el.style.display = 'none'; });
-      }
-      if (advCapsuleMode === 'silent' || !textEl) continue;
-      const sw = m.swipe_id || 0;
-      // 优先读取该楼层 + swipe 真实入账的 advLogs 历史快照，杜绝历史楼层错显“今天最新累计值”
-      const loggedEntries = [];
-      for (const sh of shops) {
-        if (!Array.isArray(sh.advLogs)) continue;
-        for (const lg of sh.advLogs) {
-          if (lg.msgId === mid && (lg.swipe || 0) === sw) {
-            loggedEntries.push({ shop: sh, delta: lg.delta, next: lg.next, reason: lg.reason });
-          }
-        }
-      }
-      if (!loggedEntries.length) continue;
-      const wrapDiv = doc.createElement('div');
-      wrapDiv.className = 'ayc-adv-capsule-wrap';
-      for (const rec of loggedEntries) {
-        const pill = doc.createElement('button');
-        pill.type = 'button';
-        pill.className = 'ayc-adv-capsule' + (rec.delta < 0 ? ' neg' : '');
-        const sign = rec.delta > 0 ? '+' : '';
-        const nextSign = rec.next >= 0 ? '+' : '';
-        const capNote = rec.delta === 0 ? '（已达上限，未再变动）' : '';
-        pill.textContent = `✦ 产业优势 · ${rec.shop.name} ${sign}${rec.delta}% → 累计 ${nextSign}${rec.next}%${capNote}（${rec.reason}）`;
-        pill.title = '点击打开产业面板查看或微调';
-        pill.onclick = () => {
-          openPanel();
-          if (ui?._openShop) ui._openShop(rec.shop.id);
-        };
-        wrapDiv.append(pill);
-      }
-      textEl.append(wrapDiv);
-    }
-  } catch {}
-}
+// 兼容旧接口名：仅做旧胶囊清理，不再向 .mes_text 注入节点
+const renderAllAdvCapsules = cleanLegacyCapsules;
 
 let currentTheme = 'light'; // 'light' | 'dark'
 let fabBadge = null, fabStyleEl = null, fabDragCleanup = null;
@@ -3068,6 +3144,8 @@ function saveTheme(mode) {
   currentTheme = mode === 'dark' ? 'dark' : 'light';
   try { host.localStorage?.setItem(THEME_STORAGE_KEY, currentTheme); } catch {}
   applyFabTheme();
+  const thBox = doc?.getElementById('ayc-adv-toast-host');
+  if (thBox) thBox.setAttribute('data-theme', currentTheme);
   if (ui && ui._applyTheme) ui._applyTheme(currentTheme);
 }
 
@@ -3146,15 +3224,48 @@ function ensureFabStyle() {
   fabStyleEl.id = 'ayc-economy-fab-style';
   fabStyleEl.textContent = `
 ayc_adv, 产业优势 { display: none !important; }
-    .ayc-adv-capsule-wrap { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; padding-top: 6px; border-top: 1px dashed rgba(156,114,56,0.28); }
-    .ayc-adv-capsule {
-      display: inline-flex; align-items: center; gap: 6px; padding: 4px 11px; border-radius: 999px;
-      border: 1px solid rgba(182,138,71,0.55); background: linear-gradient(135deg, rgba(244,234,213,0.92), rgba(235,221,192,0.92));
-      color: #5b3d17; font: 600 12px/1.35 system-ui, -apple-system, sans-serif; cursor: pointer;
-      box-shadow: 0 2px 6px rgba(60,38,14,0.12); transition: transform .15s ease, box-shadow .15s ease;
+    #ayc-adv-toast-host {
+      position: fixed; right: 20px; bottom: 84px; z-index: 9985;
+      display: flex; flex-direction: column; gap: 8px; max-width: min(360px, calc(100vw - 32px));
+      pointer-events: none; font-family: system-ui, -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif;
     }
-    .ayc-adv-capsule:hover { transform: translateY(-1px); box-shadow: 0 4px 10px rgba(60,38,14,0.22); }
-    .ayc-adv-capsule.neg { border-color: rgba(164,61,51,0.55); background: rgba(250,235,233,0.92); color: #7e231c; }
+    .ayc-toast-card {
+      pointer-events: auto; cursor: pointer;
+      padding: 10px 13px 10px 14px; border-radius: 11px;
+      border: 1px solid rgba(200, 157, 88, 0.42);
+      border-left: 3px solid #c89d58;
+      background: rgba(26, 22, 18, 0.84); color: #f1e6d2;
+      backdrop-filter: blur(10px); -webkit-backdrop-filter: blur(10px);
+      box-shadow: 0 8px 24px rgba(0, 0, 0, 0.34);
+      display: grid; gap: 4px;
+      animation: aycToastIn .24s cubic-bezier(.22, 1, .36, 1);
+      transition: opacity .22s ease, transform .22s ease, border-color .15s ease;
+    }
+    #ayc-adv-toast-host[data-theme="light"] .ayc-toast-card {
+      background: rgba(251, 246, 236, 0.90); color: #3d2b16;
+      border-color: rgba(156, 114, 56, 0.38); border-left-color: #9c7238;
+      box-shadow: 0 8px 22px rgba(72, 48, 18, 0.16);
+    }
+    .ayc-toast-card:hover { transform: translateY(-1px); border-color: rgba(214, 173, 102, 0.78); }
+    .ayc-toast-card.neg { border-left-color: #c24b40; }
+    .ayc-toast-card.leaving { opacity: 0; transform: translateX(18px); pointer-events: none; }
+    .ayc-toast-head { display: flex; align-items: center; gap: 8px; font-size: 12px; }
+    .ayc-toast-title { font-weight: 700; color: #e2bd7c; letter-spacing: .02em; }
+    #ayc-adv-toast-host[data-theme="light"] .ayc-toast-title { color: #7a521f; }
+    .ayc-toast-badge {
+      margin-left: auto; font-size: 11px; font-weight: 700; padding: 1px 7px; border-radius: 999px;
+      background: rgba(200, 157, 88, 0.2); color: #f2d298;
+    }
+    #ayc-adv-toast-host[data-theme="light"] .ayc-toast-badge { background: rgba(156, 114, 56, 0.14); color: #6e4614; }
+    .ayc-toast-badge.neg { background: rgba(194, 75, 64, 0.22); color: #f5a69f; }
+    #ayc-adv-toast-host[data-theme="light"] .ayc-toast-badge.neg { background: rgba(194, 75, 64, 0.14); color: #8c241b; }
+    .ayc-toast-close {
+      background: transparent; border: none; color: inherit; opacity: .55; cursor: pointer;
+      font-size: 15px; line-height: 1; padding: 0 2px;
+    }
+    .ayc-toast-close:hover { opacity: 1; }
+    .ayc-toast-body { font-size: 12px; opacity: .88; line-height: 1.4; word-break: break-word; }
+    @keyframes aycToastIn { from { opacity: 0; transform: translateY(10px); } to { opacity: 1; transform: translateY(0); } }
     #ayc-economy-fab {
   position: fixed;
   width: 50px;
@@ -4582,11 +4693,11 @@ function openPanel() {
       // 2.5 产业优势楼层提示条
       const rAdv = wrap(card, 'setting-row');
       const lAdv = add(rAdv, 'div');
-      add(lAdv, 'span', '产业优势楼层提示').className = 'setting-title';
-      add(lAdv, 'span', '模型在幕后调整产业优势后，在楼层底部显示精致暗金微胶囊，或完全静默仅记入账本。').className = 'setting-desc';
+      add(lAdv, 'span', '产业优势变动通知').className = 'setting-title';
+      add(lAdv, 'span', '模型在幕后调整产业优势后，在屏幕右下角弹出磨砂暗金浮窗提示（完全不侵入聊天正文与状态栏），或纯静默记入账本。').className = 'setting-desc';
       const advSeg = wrap(rAdv, 'seg');
-      const bAdvShow = button(advSeg, '暗金微胶囊', () => { saveAdvCapsuleMode('show'); syncPrefStates(); info('已开启楼层底部微胶囊提示。'); });
-      const bAdvSilent = button(advSeg, '纯静默记录', () => { saveAdvCapsuleMode('silent'); syncPrefStates(); info('已切换为纯静默记录，正文楼层不显示提示条。'); });
+      const bAdvShow = button(advSeg, '角落浮窗通知', () => { saveAdvCapsuleMode('show'); syncPrefStates(); info('已开启右下角磨砂浮窗通知。'); });
+      const bAdvSilent = button(advSeg, '纯静默记录', () => { saveAdvCapsuleMode('silent'); syncPrefStates(); info('已切换为纯静默记录，仅在产业面板中留档。'); });
 
             // 3. 重置悬浮球位置
       const r3 = wrap(card, 'setting-row');
@@ -4792,6 +4903,8 @@ host.destinyEconomy = {
   parseAdvTags,
   computeChainSynergy,
   processLatestAdvTags,
-  renderAllAdvCapsules
+  renderAllAdvCapsules,
+  findPromptInsertIndex,
+  showAdvToast
 };
 })();
